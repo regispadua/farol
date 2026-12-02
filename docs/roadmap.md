@@ -11,11 +11,11 @@
 
 ## Fase 1 - Conexao
 
-- [ ] Servidor de sinalizacao QUIC com registro de IDs
-- [ ] Handshake com desafio assinado e nonces
-- [ ] Hole punching e relay quando o caminho direto falha
+- [x] Servidor de sinalizacao QUIC com registro de IDs
+- [x] Handshake com desafio assinado e nonces
+- [~] Hole punching e relay quando o caminho direto falha (relay ok, hole punching pendente)
 - [ ] Troca de chaves hibrida X25519 + ML-KEM-768
-- [ ] Teste de integracao: dois processos, uma sessao de controle
+- [x] Teste de integracao: dois processos, uma sessao de controle
 
 ## Fase 2 - Tela e entrada
 
