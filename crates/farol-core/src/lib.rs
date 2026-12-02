@@ -10,6 +10,7 @@
 
 pub mod crypto;
 pub mod error;
+pub mod framing;
 pub mod ids;
 pub mod protocol;
 
