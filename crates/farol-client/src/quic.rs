@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -63,17 +62,4 @@ pub fn make_endpoint(insecure: bool) -> Result<quinn::Endpoint> {
     let quic_config: QuicClientConfig = crypto.try_into().context("config QUIC invalida")?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_config)));
     Ok(endpoint)
-}
-
-pub async fn connect(
-    endpoint: &quinn::Endpoint,
-    server: SocketAddr,
-    server_name: &str,
-) -> Result<quinn::Connection> {
-    let connection = endpoint
-        .connect(server, server_name)
-        .context("falha ao iniciar conexao QUIC")?
-        .await
-        .context("falha ao concluir handshake QUIC")?;
-    Ok(connection)
 }

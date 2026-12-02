@@ -35,6 +35,19 @@ atualizacao nem decifra sessoes passadas.
   sinalizacao nunca ve senha nem codigo. Antes de autenticar, toda mensagem da sessao e
   descartada e auditada.
 
+## Operacao (Fase 5)
+
+- Chave do mantenedor separada de servidor/agente/cliente; `farol-publish new-key`
+  nao sobrescreve chave existente (0600 no Unix). So a chave publica vai aos clientes.
+- O agente apenas repassa avisos/manifesto ja assinados; quem verifica e o cliente.
+- Atualizacao nunca e executada automaticamente: o pacote so e gravado depois de
+  assinatura, anti-rollback, versao minima e SHA-256 conferidos.
+- WSS na 443: o TLS externo serve para atravessar firewall/proxy. Enquanto a
+  verificacao de certificado nao existe (`--insecure`), a autenticidade do servidor
+  vem do QUIC interno (HelloAck assinado + TOFU) e o conteudo da sessao continua
+  cifrado ponta a ponta; o operador do WSS ve so datagramas QUIC cifrados.
+- Porta 443 no Linux exige `CAP_NET_BIND_SERVICE` (ou proxy reverso).
+
 ## Acesso governado (Fase 4)
 
 - Allowlist de dispositivos no host (`--allow-device`): fora dela, `ConnectReject Unauthorized`.

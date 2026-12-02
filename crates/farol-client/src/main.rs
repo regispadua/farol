@@ -74,6 +74,24 @@ struct Args {
     #[arg(long)]
     insecure: bool,
 
+    /// Fallback WSS (`host`, `host:porta`; sem porta usa 443) quando QUIC/UDP
+    /// estiver bloqueado.
+    #[arg(long, env = "FAROL_WSS")]
+    wss: Option<String>,
+
+    /// Usa WSS direto, sem tentar QUIC antes.
+    #[arg(long)]
+    force_wss: bool,
+
+    /// Tempo maximo da tentativa QUIC direta antes do fallback (ms).
+    #[arg(long, default_value_t = 3000)]
+    quic_timeout_ms: u64,
+
+    /// Diretorio onde um pacote de atualizacao verificado (assinatura,
+    /// anti-rollback e SHA-256) e preparado. Nunca e executado.
+    #[arg(long)]
+    update_dir: Option<PathBuf>,
+
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
     log: String,
@@ -121,9 +139,105 @@ fn init_tracing(level: &str) -> Result<()> {
     Ok(())
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fase 5: verifica assinatura + anti-rollback; se for mais nova e houver
+/// `--update-dir`, obtem o pacote, confere SHA-256 e o deixa preparado.
+/// Nunca executa o pacote.
+fn handle_update(
+    manifest: &farol_core::session_proto::UpdateManifest,
+    maintainer: &farol_core::crypto::PublicKey,
+    update_dir: Option<&Path>,
+) {
+    let current = env!("CARGO_PKG_VERSION");
+    let newer = match farol_core::ops::verify_update_manifest(manifest, current, maintainer) {
+        Ok(newer) => newer,
+        Err(err) => {
+            println!("update rejeitado: {err}");
+            return;
+        }
+    };
+    println!(
+        "update assinado verificado; anti-rollback ok; nova={newer}; NAO aplicado automaticamente"
+    );
+    if !newer {
+        return;
+    }
+    let Some(dir) = update_dir else {
+        return;
+    };
+    match stage_update(manifest, maintainer, current, dir) {
+        Ok(path) => println!(
+            "update preparado (nao executado): versao={} -> {}",
+            manifest.version,
+            path.display()
+        ),
+        Err(err) => println!("update rejeitado: {err:#}"),
+    }
+}
+
+fn read_update_package(url: &str) -> Result<Vec<u8>> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        bail!("download HTTP(S) de pacote ainda nao implementado: {url}");
+    }
+    let path = match url.strip_prefix("file://") {
+        // file:///C:/x -> C:/x no Windows; file:///opt/x -> /opt/x no Unix
+        Some(rest) if cfg!(windows) && rest.len() > 3 && rest.as_bytes()[2] == b':' => &rest[1..],
+        Some(rest) => rest,
+        None => url,
+    };
+    std::fs::read(path).with_context(|| format!("falha ao ler pacote {path}"))
+}
+
+fn stage_update(
+    manifest: &farol_core::session_proto::UpdateManifest,
+    maintainer: &farol_core::crypto::PublicKey,
+    current: &str,
+    dir: &Path,
+) -> Result<PathBuf> {
+    let data = read_update_package(&manifest.url)?;
+    farol_core::ops::verify_update_package(manifest, &data, current, maintainer)?;
+    let version: String = manifest
+        .version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    std::fs::create_dir_all(dir).with_context(|| format!("falha ao criar {}", dir.display()))?;
+    let final_path = dir.join(format!("farol-{version}.update"));
+    let part = dir.join(format!("farol-{version}.update.part"));
+    std::fs::write(&part, &data).with_context(|| format!("falha ao gravar {}", part.display()))?;
+    std::fs::rename(&part, &final_path)?;
+    Ok(final_path)
+}
+
+/// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
+async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
+    let wss = args
+        .wss
+        .as_deref()
+        .map(farol_wss::parse_wss_target)
+        .transpose()?;
+    let (connection, transport) = farol_wss::connect_with_fallback(
+        endpoint,
+        args.server,
+        wss,
+        args.force_wss,
+        std::time::Duration::from_millis(args.quic_timeout_ms),
+        args.insecure,
+    )
+    .await?;
+    println!("transporte: {transport}");
+    Ok(connection)
+}
+
 async fn do_ping(args: &Args) -> Result<()> {
     let endpoint = quic::make_endpoint(args.insecure)?;
-    let connection = quic::connect(&endpoint, args.server, "localhost").await?;
+    let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let envelope = Envelope::new(Message::Ping { nonce: 42 });
     write_envelope(&mut send, &envelope).await?;
@@ -161,7 +275,7 @@ async fn authenticate(
     }
 
     let endpoint = quic::make_endpoint(args.insecure)?;
-    let connection = quic::connect(&endpoint, args.server, "localhost").await?;
+    let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
 
     let mut client_nonce = [0u8; 32];
@@ -520,8 +634,11 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                             notices,
                                         } => {
                                             for notice in notices {
-                                                match farol_core::ops::verify_notice(&notice, &notice_publisher)
-                                                {
+                                                match farol_core::ops::verify_notice_at(
+                                                    &notice,
+                                                    &notice_publisher,
+                                                    unix_now(),
+                                                ) {
                                                     Ok(()) => println!(
                                                         "aviso assinado ok: {} {}",
                                                         notice.title, notice.body
@@ -536,17 +653,11 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                             manifest,
                                         } => {
                                             update_seen = true;
-                                            match farol_core::ops::verify_update_package(
+                                            handle_update(
                                                 &manifest,
-                                                &[],
-                                                env!("CARGO_PKG_VERSION"),
                                                 &notice_publisher,
-                                            ) {
-                                                Ok(newer) => println!(
-                                                    "update assinado verificado; anti-rollback ok; nova={newer}; NAO aplicado automaticamente"
-                                                ),
-                                                Err(err) => println!("update rejeitado: {err}"),
-                                            }
+                                                args.update_dir.as_deref(),
+                                            );
                                         }
                                         farol_core::session_proto::SessionMessage::AudioChunk {
                                             stream_id,
@@ -775,4 +886,54 @@ async fn write_envelope(send: &mut quinn::SendStream, envelope: &Envelope) -> Re
     let frame = encode_frame(envelope)?;
     send.write_all(&frame).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use farol_core::crypto::{Identity, SignatureBytes};
+    use farol_core::session_proto::UpdateManifest;
+
+    fn manifest_for(maint: &Identity, version: &str, data: &[u8], url: String) -> UpdateManifest {
+        let mut m = UpdateManifest {
+            version: version.into(),
+            min_version: "0.0.1".into(),
+            sha256: farol_core::ops::sha256_bytes(data),
+            url,
+            signature: SignatureBytes::from_bytes([0u8; 64]),
+        };
+        farol_core::ops::sign_update_manifest(maint, &mut m);
+        m
+    }
+
+    #[test]
+    fn prepara_pacote_verificado_e_recusa_adulterado() {
+        let dir = std::env::temp_dir().join(format!("farol-stage-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg = dir.join("pacote.bin");
+        std::fs::write(&pkg, b"conteudo-do-pacote").unwrap();
+        let maint = Identity::generate();
+        let out = dir.join("staged");
+
+        let m = manifest_for(
+            &maint,
+            "9.9.9",
+            b"conteudo-do-pacote",
+            format!("file://{}", pkg.display()),
+        );
+        let staged = stage_update(&m, &maint.public_key(), "0.1.0", &out).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"conteudo-do-pacote");
+        assert!(staged.ends_with("farol-9.9.9.update"));
+
+        // pacote trocado depois da assinatura
+        std::fs::write(&pkg, b"conteudo-malicioso").unwrap();
+        let err = stage_update(&m, &maint.public_key(), "0.1.0", &out).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+
+        // HTTP ainda nao suportado: erro explicito, nada baixado
+        let m_http = manifest_for(&maint, "9.9.9", b"x", "https://example.com/p".into());
+        assert!(stage_update(&m_http, &maint.public_key(), "0.1.0", &out).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

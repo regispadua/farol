@@ -110,6 +110,8 @@ fn fase3_transferencia_arquivo_e2e() {
         ])
         .arg(base.join("a"))
         .args(["--log", "warn"])
+        // isola `farol-downloads` neste teste (nao reaproveita arquivos de rodadas anteriores)
+        .current_dir(base.join("a"))
         .stdout(Stdio::from(a_file))
         .stderr(Stdio::null())
         .spawn()
@@ -150,8 +152,9 @@ fn fase3_transferencia_arquivo_e2e() {
     );
 
     // Destino: gravação sanitizada + validação integral de SHA-256.
-    let dl_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("farol-downloads");
-    fs::create_dir_all(&dl_dir).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let dl_dir = base.join("a").join("farol-downloads");
+    assert!(dl_dir.is_dir(), "agente nao criou {}", dl_dir.display());
     let mut found = 0usize;
     for entry in fs::read_dir(&dl_dir).unwrap() {
         let entry = entry.unwrap();

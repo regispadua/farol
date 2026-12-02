@@ -100,7 +100,7 @@ cargo run -p farol-server -- --bind 127.0.0.1:47800
 | 2 | Captura e controle de tela Windows/Linux | planejado |
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
 | 4 | Acesso nao assistido, 2FA, auditoria | nucleo entregue e testado (Rust puro); selagem no SO e GUI pendentes |
-| 5 | Quadro de avisos, atualizacao assinada, instaladores | em andamento (avisos/updates entregues; instaladores pendentes) |
+| 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (preparo sem executar) e WSS 443 entregues e testados E2E; download HTTP(S), aplicacao do binario e instaladores pendentes |
 | 6 | Wayland, multi-monitor, modo privacidade, gravacao | planejado |
 
 ## Seguranca

@@ -48,10 +48,12 @@
 
 ## Fase 5 - Operacao
 
-- [ ] Quadro de avisos assinado (implementado; Ed25519, smoke E2E pendente)
-- [ ] Atualizacao remota com manifesto assinado e rollback (implementado; anti-rollback SemVer verificado, smoke E2E pendente)
+- [x] Quadro de avisos assinado com chave Ed25519 dedicada do mantenedor (`farol-publish`), aviso forjado e aviso datado no futuro recusados; E2E `tests/fase5.rs`
+- [x] Atualizacao remota com manifesto assinado: anti-rollback SemVer, versao minima, SHA-256 do pacote, preparo em `--update-dir` **sem executar**; rollback e pacote adulterado recusados em E2E
+- [x] Fallback WSS na 443 (`farol-wss`): QUIC tunelado em WebSocket/TLS quando UDP esta bloqueado; E2E com UDP descartado e teste manual na porta 443 real (Windows)
+- [ ] Download HTTP(S) do pacote (hoje so `file://`/caminho local) e aplicacao/troca do binario com rollback local
+- [ ] Verificacao do certificado TLS do WSS/QUIC por CA ou pin (hoje `--insecure` em dev; servidor autenticado por HelloAck assinado + TOFU)
 - [ ] Instaladores MSI e pacotes deb/rpm
-- [ ] Fallback WSS na 443
 
 ## Fase 6 - Refinamento
 

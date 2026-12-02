@@ -1,0 +1,24 @@
+[package]
+name = "farol-wss"
+description = "Fallback WSS (porta 443) do Farol: tunel de datagramas QUIC dentro de WebSocket sobre TLS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

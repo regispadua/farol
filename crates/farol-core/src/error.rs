@@ -30,6 +30,14 @@ pub enum Error {
     #[error("identificador invalido: {0}")]
     InvalidId(String),
 
+    /// Atualizacao recusada: rollback, versao invalida ou pacote adulterado (Fase 5).
+    #[error("atualizacao recusada: {0}")]
+    UpdateRejected(String),
+
+    /// Aviso recusado por data invalida (Fase 5).
+    #[error("aviso recusado: {0}")]
+    NoticeRejected(String),
+
     /// Acesso negado pela politica do host (Fase 4).
     #[error("acesso negado: {0}")]
     AccessDenied(String),

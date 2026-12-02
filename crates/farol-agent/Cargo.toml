@@ -16,6 +16,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 farol-core.workspace = true
+farol-wss.workspace = true
 getrandom.workspace = true
 quinn.workspace = true
 rustls.workspace = true

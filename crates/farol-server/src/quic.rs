@@ -33,7 +33,7 @@ impl QuicServer {
     }
 }
 
-fn self_signed_cert() -> Result<(Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>)> {
+pub fn self_signed_cert() -> Result<(Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>)> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "farol".into()])
         .context("falha ao gerar certificado autoassinado")?;
     let cert_der = CertificateDer::from(cert.cert);

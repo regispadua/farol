@@ -128,6 +128,28 @@ entre tipos de mensagem.
 - Apos `max_auth_attempts` falhas, `access_result` com `granted = false` e o
   host descarta a cifra da sessao.
 
+### Avisos e atualizacao (Fase 5, implementado e testado)
+
+- `notice_board { notices }`: cada aviso e assinado pela chave Ed25519 dedicada do
+  mantenedor (`farol-publish sign-notice`), sobre `farol-notice-v1\0 id\0 title\0 body\0 published_at`.
+  O cliente verifica com `--notice-key` e recusa aviso com `published_at` mais de
+  300 s no futuro.
+- `update_available { manifest }`: assinatura sobre `farol-update-v1\0 version\0 min_version\0 sha256 url`.
+  O cliente recusa versao abaixo de `min_version` ou da versao atual (rollback). Se
+  for mais nova e houver `--update-dir`, le o pacote de `url` (`file://` por
+  enquanto), confere SHA-256 e grava `farol-<versao>.update`. Nada e executado.
+
+## 5b. Transporte de fallback (WSS, Fase 5)
+
+- Servidor: `--wss` (TCP `0.0.0.0:443`) ou `--wss-bind <end>`; upgrade WebSocket
+  apenas em `/farol`, sobre TLS 1.3.
+- Cliente/agente: `--wss <host[:porta]>` (sem porta = 443). Tentam QUIC direto por
+  `--quic-timeout-ms` (padrao 3000); sem resposta, abrem o WSS. `--force-wss`
+  pula a tentativa direta.
+- Cada mensagem WebSocket binaria carrega **um datagrama QUIC inteiro**. O
+  servidor entrega o datagrama ao proprio endpoint QUIC. Tudo acima (registro,
+  TOFU, handshake hibrido, cifra E2E, Fase 4) e identico nos dois transportes.
+
 ## 6. Keepalive e expiracao
 
 - Registro sem atividade expira (padrao sugerido: 45s).

@@ -41,6 +41,27 @@ struct Args {
     #[arg(long)]
     insecure: bool,
 
+    /// Fallback WSS (`host`, `host:porta`; sem porta usa 443) quando QUIC/UDP
+    /// estiver bloqueado.
+    #[arg(long, env = "FAROL_WSS")]
+    wss: Option<String>,
+
+    /// Usa WSS direto, sem tentar QUIC antes.
+    #[arg(long)]
+    force_wss: bool,
+
+    /// Tempo maximo da tentativa QUIC direta antes do fallback (ms).
+    #[arg(long, default_value_t = 3000)]
+    quic_timeout_ms: u64,
+
+    /// Arquivo JSON com avisos ja assinados pelo mantenedor (`farol-publish`).
+    #[arg(long)]
+    notices: Option<PathBuf>,
+
+    /// Arquivo JSON com manifesto de atualizacao assinado (`farol-publish`).
+    #[arg(long)]
+    update_manifest: Option<PathBuf>,
+
     /// Aceita todas as ofertas de conexao (fase 1D, sem prompt).
     #[arg(long)]
     accept_all: bool,
@@ -149,6 +170,7 @@ async fn main() -> Result<()> {
 
     if args.register {
         let ctx = std::sync::Arc::new(build_access_ctx(&args, &data_dir)?);
+        load_publications(&args)?;
         let connection = do_register(&args, &data_dir, &identity).await?;
         println!("aguardando ofertas de conexao (Ctrl+C para sair)");
         listen_loop(
@@ -168,6 +190,69 @@ async fn main() -> Result<()> {
         .await
         .context("falha ao aguardar sinal de encerramento")?;
     Ok(())
+}
+
+/// Avisos e manifesto pre-assinados pelo mantenedor (Fase 5).
+struct Publications {
+    notices: Option<Vec<farol_core::session_proto::SignedNotice>>,
+    manifest: Option<farol_core::session_proto::UpdateManifest>,
+}
+
+static PUBLICATIONS: std::sync::OnceLock<Publications> = std::sync::OnceLock::new();
+
+fn load_publications(args: &Args) -> Result<()> {
+    let notices = match &args.notices {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("falha ao ler {}", path.display()))?;
+            let list: Vec<farol_core::session_proto::SignedNotice> =
+                serde_json::from_str(&text).context("--notices: JSON invalido")?;
+            println!(
+                "Avisos      : {} publicado(s) de {}",
+                list.len(),
+                path.display()
+            );
+            Some(list)
+        }
+        None => None,
+    };
+    let manifest = match &args.update_manifest {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("falha ao ler {}", path.display()))?;
+            let m: farol_core::session_proto::UpdateManifest =
+                serde_json::from_str(&text).context("--update-manifest: JSON invalido")?;
+            println!(
+                "Atualizacao : manifesto {} de {}",
+                m.version,
+                path.display()
+            );
+            Some(m)
+        }
+        None => None,
+    };
+    let _ = PUBLICATIONS.set(Publications { notices, manifest });
+    Ok(())
+}
+
+/// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
+async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
+    let wss = args
+        .wss
+        .as_deref()
+        .map(farol_wss::parse_wss_target)
+        .transpose()?;
+    let (connection, transport) = farol_wss::connect_with_fallback(
+        endpoint,
+        args.server,
+        wss,
+        args.force_wss,
+        std::time::Duration::from_millis(args.quic_timeout_ms),
+        args.insecure,
+    )
+    .await?;
+    println!("transporte: {transport}");
+    Ok(connection)
 }
 
 fn build_access_ctx(args: &Args, data_dir: &Path) -> Result<access_ctx::AccessCtx> {
@@ -228,7 +313,7 @@ async fn do_register(
 ) -> Result<quinn::Connection> {
     let device = identity.public_key().device_id();
     let endpoint = quic::make_endpoint(args.insecure)?;
-    let connection = quic::connect(&endpoint, args.server, "localhost").await?;
+    let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
 
     let mut client_nonce = [0u8; 32];
@@ -354,34 +439,44 @@ async fn send_notice_and_update(
     sessions: &Ciphers,
     notice_identity: &farol_core::crypto::Identity,
 ) -> Result<()> {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut notice = farol_core::session_proto::SignedNotice {
-        id: format!("session-{session}"),
-        title: "Farol".into(),
-        body: "Sessao pronta; protocolo hibrido X25519 + ML-KEM-768".into(),
-        published_at: access_ctx::now_secs(),
-        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+    let published = PUBLICATIONS.get();
+    // Fase 5: avisos e manifesto vem pre-assinados pelo mantenedor (`farol-publish`).
+    // Sem eles, o agente publica um aviso/manifesto proprio com chave dedicada efemera.
+    let notices = match published.and_then(|p| p.notices.clone()) {
+        Some(n) => n,
+        None => {
+            let mut notice = farol_core::session_proto::SignedNotice {
+                id: format!("session-{session}"),
+                title: "Farol".into(),
+                body: "Sessao pronta; protocolo hibrido X25519 + ML-KEM-768".into(),
+                published_at: access_ctx::now_secs(),
+                signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+            };
+            farol_core::ops::sign_notice(notice_identity, &mut notice);
+            vec![notice]
+        }
     };
-    let payload = farol_core::ops::notice_signing_payload(&notice);
-    notice.signature = farol_core::crypto::SignatureBytes::from(notice_identity.sign(&payload));
-    let mut manifest = farol_core::session_proto::UpdateManifest {
-        version: version.into(),
-        min_version: version.into(),
-        sha256: farol_core::ops::sha256_bytes(b""),
-        url: String::new(),
-        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+    let manifest = match published.and_then(|p| p.manifest.clone()) {
+        Some(m) => m,
+        None => {
+            let version = env!("CARGO_PKG_VERSION");
+            let mut manifest = farol_core::session_proto::UpdateManifest {
+                version: version.into(),
+                min_version: version.into(),
+                sha256: farol_core::ops::sha256_bytes(b""),
+                url: String::new(),
+                signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+            };
+            farol_core::ops::sign_update_manifest(notice_identity, &mut manifest);
+            manifest
+        }
     };
-    let update_payload = farol_core::ops::update_signing_payload(&manifest);
-    manifest.signature =
-        farol_core::crypto::SignatureBytes::from(notice_identity.sign(&update_payload));
     send_to_session(
         conn,
         device,
         session,
         sessions,
-        &farol_core::session_proto::SessionMessage::NoticeBoard {
-            notices: vec![notice],
-        },
+        &farol_core::session_proto::SessionMessage::NoticeBoard { notices },
     )
     .await?;
     send_to_session(

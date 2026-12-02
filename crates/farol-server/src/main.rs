@@ -32,6 +32,14 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0:47800", env = "FAROL_BIND")]
     bind: SocketAddr,
 
+    /// Ativa o fallback WSS em 0.0.0.0:443 (TCP) para clientes com UDP bloqueado.
+    #[arg(long, env = "FAROL_WSS")]
+    wss: bool,
+
+    /// Endereco TCP do fallback WSS (implica `--wss`). Padrao: 0.0.0.0:443.
+    #[arg(long, env = "FAROL_WSS_BIND")]
+    wss_bind: Option<SocketAddr>,
+
     /// Diretorio de dados (identidade do servidor).
     #[arg(long, env = "FAROL_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -81,6 +89,35 @@ async fn main() -> Result<()> {
 
     let server = quic::QuicServer::bind(args.bind)?;
     tracing::info!(address = %server.local_addr()?, "escutando QUIC");
+
+    // Fase 5: fallback WSS (TCP/443) que tunela os mesmos datagramas QUIC.
+    if args.wss || args.wss_bind.is_some() {
+        let wss_bind = args
+            .wss_bind
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], farol_wss::DEFAULT_WSS_PORT)));
+        let mut quic_target = server.local_addr()?;
+        if quic_target.ip().is_unspecified() {
+            quic_target.set_ip(if quic_target.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        let listener = tokio::net::TcpListener::bind(wss_bind)
+            .await
+            .with_context(|| {
+                format!("nao foi possivel escutar WSS em {wss_bind} (porta 443 no Linux exige CAP_NET_BIND_SERVICE)")
+            })?;
+        let (certs, key) = quic::self_signed_cert()?;
+        let tls = farol_wss::server_tls_config(certs, key.into())?;
+        println!("WSS fallback: {} -> {quic_target}", listener.local_addr()?);
+        tracing::info!(address = %listener.local_addr()?, %quic_target, "escutando WSS (fallback)");
+        tokio::spawn(async move {
+            if let Err(err) = farol_wss::serve(listener, tls, quic_target).await {
+                tracing::error!(%err, "WSS encerrado");
+            }
+        });
+    }
 
     let state = Arc::new(ServerState {
         identity,
