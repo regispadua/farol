@@ -1,14 +1,16 @@
 //! Cliente controlador do Farol.
 
+mod identity_store;
 mod quic;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use farol_core::framing::{LEN_PREFIX, decode_frame, encode_frame, read_len_prefix};
 use farol_core::ids::DeviceId;
-use farol_core::protocol::{Envelope, Message};
+use farol_core::protocol::{Envelope, Message, auth_signing_payload, hello_ack_signing_payload};
 use tracing_subscriber::EnvFilter;
 
 /// Cliente controlador do Farol.
@@ -26,6 +28,14 @@ struct Args {
     /// Testa conectividade QUIC enviando um ping.
     #[arg(long)]
     ping: bool,
+
+    /// Registra este dispositivo no servidor (handshake Hello/Authenticate).
+    #[arg(long)]
+    register: bool,
+
+    /// Diretorio de dados (identidade e chaves TOFU).
+    #[arg(long, env = "FAROL_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 
     /// Aceita certificado autoassinado (apenas desenvolvimento).
     #[arg(long)]
@@ -47,12 +57,16 @@ async fn main() -> Result<()> {
     if args.ping {
         return do_ping(&args).await;
     }
+    if args.register {
+        return do_register(&args).await;
+    }
 
     let Some(raw_target) = args.connect else {
         println!("farol-client {}", farol_core::VERSION);
         println!();
         println!("Uso:");
         println!("  farol-client --ping --insecure [--server <endereco>]");
+        println!("  farol-client --register --insecure [--server <endereco>]");
         println!("  farol-client --connect <ID> [--server <endereco>]");
         return Ok(());
     };
@@ -64,7 +78,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         %target,
         server = %args.server,
-        "destino valido; conexao de controle ainda nao implementada (fase 1C+)"
+        "destino valido; conexao de controle ainda nao implementada (fase 1D+)"
     );
     Ok(())
 }
@@ -94,9 +108,124 @@ async fn do_ping(args: &Args) -> Result<()> {
             Ok(())
         }
         other => {
-            anyhow::bail!("resposta inesperada: {other:?}");
+            bail!("resposta inesperada: {other:?}");
         }
     }
+}
+
+async fn do_register(args: &Args) -> Result<()> {
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(identity_store::default_data_dir);
+    let (identity, created) = identity_store::load_or_create(&data_dir)?;
+    let device = identity.public_key().device_id();
+    if created {
+        println!("Identidade criada: {device}");
+    }
+
+    let endpoint = quic::make_endpoint(args.insecure)?;
+    let connection = quic::connect(&endpoint, args.server, "localhost").await?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+
+    let mut client_nonce = [0u8; 32];
+    getrandom::fill(&mut client_nonce).context("falha ao gerar nonce")?;
+
+    let hello = Envelope::new(Message::Hello {
+        device,
+        public_key: identity.public_key(),
+        nonce: client_nonce,
+    });
+    write_envelope(&mut send, &hello).await?;
+
+    let ack = read_envelope(&mut recv).await?;
+    ack.validate()?;
+    let Message::HelloAck {
+        server_key,
+        nonce: server_nonce,
+        echo,
+        signature,
+    } = ack.message
+    else {
+        bail!("resposta inesperada ao hello: {:?}", ack.message);
+    };
+    if echo != client_nonce {
+        bail!("servidor ecoou nonce errado");
+    }
+    let hello_payload = hello_ack_signing_payload(
+        farol_core::PROTOCOL_VERSION,
+        &client_nonce,
+        &server_nonce,
+        device,
+        &identity.public_key(),
+    );
+    server_key
+        .verify(&hello_payload, &signature.to_signature())
+        .context("assinatura do servidor invalida")?;
+
+    tofu_check(&data_dir, &args.server, &server_key)?;
+
+    let auth_payload = auth_signing_payload(
+        farol_core::PROTOCOL_VERSION,
+        &server_nonce,
+        &client_nonce,
+        device,
+        &server_key,
+    );
+    let auth = Envelope::new(Message::Authenticate {
+        device,
+        signature: identity.sign_bytes(&auth_payload),
+    });
+    write_envelope(&mut send, &auth).await?;
+    send.finish()?;
+
+    let response = read_envelope(&mut recv).await?;
+    response.validate()?;
+    match response.message {
+        Message::AuthOk { expires_in_secs } => {
+            println!("registrado: {device}");
+            println!("servidor: {}", server_key.fingerprint());
+            println!("expira_em_s: {expires_in_secs}");
+            Ok(())
+        }
+        Message::Error { code, message } => {
+            bail!("servidor recusou ({:?}): {message}", code);
+        }
+        other => bail!("resposta inesperada: {other:?}"),
+    }
+}
+
+fn tofu_check(
+    data_dir: &Path,
+    server: &SocketAddr,
+    server_key: &farol_core::crypto::PublicKey,
+) -> Result<()> {
+    let dir = data_dir.join("known_servers");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("nao foi possivel criar {}", dir.display()))?;
+    let name = server.to_string().replace([':', '[', ']'], "_");
+    let path = dir.join(format!("{name}.key"));
+    let current = server_key.to_string();
+    if path.exists() {
+        let saved = std::fs::read_to_string(&path)
+            .with_context(|| format!("nao foi possivel ler {}", path.display()))?;
+        if saved.trim() != current {
+            bail!(
+                "chave do servidor mudou! salvo={}, recebido={}. Remova {} se a troca foi intencional.",
+                saved.trim(),
+                server_key.fingerprint(),
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+    std::fs::write(&path, &current)
+        .with_context(|| format!("nao foi possivel gravar {}", path.display()))?;
+    println!(
+        "TOFU: chave do servidor salva ({}).",
+        server_key.fingerprint()
+    );
+    Ok(())
 }
 
 async fn read_envelope(recv: &mut quinn::RecvStream) -> Result<Envelope> {
