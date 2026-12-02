@@ -231,6 +231,8 @@ fn fase3_4_chat_notice_update_e2e() {
         .arg(base.join("c"))
         .args(["--test-screen", "--chat"])
         .arg("ola fase3")
+        .args(["--clipboard"])
+        .arg("texto clipboard fase3")
         .arg("--notice-key")
         .arg(&notice_key)
         .args(["--log", "warn"])
@@ -250,12 +252,17 @@ fn fase3_4_chat_notice_update_e2e() {
         stdout.contains("update assinado verificado; anti-rollback ok"),
         "stdout:\n{stdout}"
     );
+    assert!(stdout.contains("audio recebido"), "stdout:\n{stdout}");
 
     thread::sleep(Duration::from_secs(2));
     let agent_out = fs::read_to_string(&a_out).unwrap_or_default();
     assert!(agent_out.contains("chat: "), "agent stdout:\n{agent_out}");
     assert!(
         agent_out.contains("ola fase3"),
+        "agent stdout:\n{agent_out}"
+    );
+    assert!(
+        agent_out.contains("clipboard recebido"),
         "agent stdout:\n{agent_out}"
     );
 

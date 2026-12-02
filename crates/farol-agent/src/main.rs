@@ -478,6 +478,28 @@ async fn handle_server_stream(
 
                             capturer.capture_frame(0, codec)
                         };
+
+                        // Fase 3: sessao de audio — envia bloco de audio no stream 0.
+                        {
+                            let guard = sessions.read().await;
+                            let Some(cipher) = guard.get(&session) else {
+                                return Ok(());
+                            };
+                            send_session_message(
+                                conn,
+                                device,
+                                session,
+                                cipher,
+                                1,
+                                &farol_core::session_proto::SessionMessage::AudioChunk {
+                                    stream_id: 0,
+                                    offset: 0,
+                                    data: vec![0u8; 1024],
+                                },
+                            )
+                            .await?;
+                        }
+
                         let messages = match frame {
                             farol_core::session_proto::SessionMessage::VideoFrame {
                                 monitor_id,

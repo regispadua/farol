@@ -478,6 +478,20 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                                 Err(err) => println!("update rejeitado: {err}"),
                                             }
                                         }
+                                        farol_core::session_proto::SessionMessage::AudioChunk {
+                                            stream_id,
+                                            offset,
+                                            data,
+                                        } => {
+                                            farol_core::ops::verify_audio_stream(
+                                                &[(offset, data.clone())],
+                                                data.len() as u64,
+                                            )?;
+                                            println!(
+                                                "audio recebido: stream={stream_id} offset={offset} bytes={}",
+                                                data.len()
+                                            );
+                                        }
                                         _ => {}
                                     }
                                 }

@@ -195,6 +195,15 @@ pub enum SessionMessage {
         /// Conteudo textual.
         text: String,
     },
+    /// Bloco de audio da sessao (Fase 3).
+    AudioChunk {
+        /// ID do stream de audio.
+        stream_id: u64,
+        /// Deslocamento em bytes (permite retomada).
+        offset: u64,
+        /// Dados do bloco (`data.len() <= CHUNK_DATA_MAX`).
+        data: Vec<u8>,
+    },
     /// Oferta de transferencia de arquivo (Fase 3).
     FileOffer {
         /// ID da transferencia.
@@ -488,6 +497,19 @@ mod tests {
         assert_eq!(
             SessionMessage::decode(&offer.encode().unwrap()).unwrap(),
             offer
+        );
+    }
+
+    #[test]
+    fn audio_chunk_ida_e_volta() {
+        let audio = SessionMessage::AudioChunk {
+            stream_id: 7,
+            offset: 0,
+            data: vec![0u8; 1024],
+        };
+        assert_eq!(
+            SessionMessage::decode(&audio.encode().unwrap()).unwrap(),
+            audio
         );
     }
 }

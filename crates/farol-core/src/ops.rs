@@ -96,6 +96,25 @@ pub fn verify_update_manifest(
     Ok(target > cur)
 }
 
+/// Verifica stream de audio: chunks contiguos, dentro de `CHUNK_DATA_MAX` e
+/// com tamanho total conferido (Fase 3).
+pub fn verify_audio_stream(chunks: &[(u64, Vec<u8>)], total_len: u64) -> Result<()> {
+    let mut expected_offset = 0u64;
+    for (offset, data) in chunks {
+        if *offset != expected_offset {
+            return Err(Error::InvalidKey);
+        }
+        if data.is_empty() || data.len() > crate::session_proto::CHUNK_DATA_MAX {
+            return Err(Error::InvalidKey);
+        }
+        expected_offset += data.len() as u64;
+    }
+    if expected_offset != total_len {
+        return Err(Error::InvalidKey);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +156,12 @@ mod tests {
         assert!(!verify_update_manifest(&manifest, "0.2.0", &id.public_key()).unwrap());
         // Rollback para versao menor que current_version deve falhar.
         assert!(verify_update_manifest(&manifest, "0.3.0", &id.public_key()).is_err());
+    }
+
+    #[test]
+    fn verifica_stream_de_audio() {
+        assert!(verify_audio_stream(&[(0, vec![0u8; 1024])], 1024).is_ok());
+        assert!(verify_audio_stream(&[(4, vec![0u8; 4])], 4).is_err());
+        assert!(verify_audio_stream(&[(0, vec![0u8; 4])], 8).is_err());
     }
 }
