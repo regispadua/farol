@@ -61,26 +61,20 @@ async fn main() -> Result<()> {
         return do_register(&args).await;
     }
 
-    let Some(raw_target) = args.connect else {
+    let Some(raw_target) = args.connect.clone() else {
         println!("farol-client {}", farol_core::VERSION);
         println!();
         println!("Uso:");
         println!("  farol-client --ping --insecure [--server <endereco>]");
         println!("  farol-client --register --insecure [--server <endereco>]");
-        println!("  farol-client --connect <ID> [--server <endereco>]");
+        println!("  farol-client --connect <ID> --insecure [--server <endereco>]");
         return Ok(());
     };
 
     let target: DeviceId = raw_target
         .parse()
         .with_context(|| format!("ID invalido: {raw_target}"))?;
-
-    tracing::info!(
-        %target,
-        server = %args.server,
-        "destino valido; conexao de controle ainda nao implementada (fase 1D+)"
-    );
-    Ok(())
+    do_connect(&args, target).await
 }
 
 fn init_tracing(level: &str) -> Result<()> {
@@ -114,6 +108,15 @@ async fn do_ping(args: &Args) -> Result<()> {
 }
 
 async fn do_register(args: &Args) -> Result<()> {
+    let (_connection, device, server_key) = authenticate(args).await?;
+    println!("registrado: {device}");
+    println!("servidor: {}", server_key.fingerprint());
+    Ok(())
+}
+
+async fn authenticate(
+    args: &Args,
+) -> Result<(quinn::Connection, DeviceId, farol_core::crypto::PublicKey)> {
     let data_dir = args
         .data_dir
         .clone()
@@ -183,13 +186,49 @@ async fn do_register(args: &Args) -> Result<()> {
     response.validate()?;
     match response.message {
         Message::AuthOk { expires_in_secs } => {
-            println!("registrado: {device}");
-            println!("servidor: {}", server_key.fingerprint());
-            println!("expira_em_s: {expires_in_secs}");
-            Ok(())
+            tracing::info!(%device, expires_in_secs, "autenticado");
+            Ok((connection, device, server_key))
         }
         Message::Error { code, message } => {
             bail!("servidor recusou ({:?}): {message}", code);
+        }
+        other => bail!("resposta inesperada: {other:?}"),
+    }
+}
+
+async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
+    let (connection, _device, _server_key) = authenticate(args).await?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    let session = farol_core::ids::new_session_id();
+    let msg = Envelope::new(Message::Connect {
+        target,
+        session,
+        permissions: farol_core::protocol::Permissions::VIEW_ONLY,
+    });
+    write_envelope(&mut send, &msg).await?;
+    send.finish()?;
+
+    let response = read_envelope(&mut recv).await?;
+    response.validate()?;
+    match response.message {
+        Message::SessionReady {
+            session: s,
+            peer,
+            peer_key,
+            role,
+            ..
+        } if s == session => {
+            println!("sessao pronta: {s}");
+            println!("peer: {peer}");
+            println!("peer_key: {}", peer_key.fingerprint());
+            println!("papel: {role:?}");
+            Ok(())
+        }
+        Message::ConnectReject { session: s, reason } if s == session => {
+            bail!("conexao recusada: {reason:?}");
+        }
+        Message::Error { code, message } => {
+            bail!("erro do servidor ({:?}): {message}", code);
         }
         other => bail!("resposta inesperada: {other:?}"),
     }

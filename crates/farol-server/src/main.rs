@@ -4,6 +4,7 @@ mod identity_store;
 mod quic;
 mod registry;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,11 +14,12 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use farol_core::crypto::Identity;
 use farol_core::framing::{LEN_PREFIX, decode_frame, encode_frame, read_len_prefix};
-use farol_core::ids::DeviceId;
+use farol_core::ids::{DeviceId, SessionId};
 use farol_core::protocol::{
-    DEFAULT_REGISTRATION_TTL_SECS, Envelope, ErrorCode, Message, auth_signing_payload,
-    hello_ack_signing_payload,
+    DEFAULT_REGISTRATION_TTL_SECS, Envelope, ErrorCode, Message, Permissions, RejectReason,
+    SessionRole, auth_signing_payload, hello_ack_signing_payload,
 };
+use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
 use crate::registry::{Registration, Registry};
@@ -39,9 +41,18 @@ struct Args {
     log: String,
 }
 
+#[derive(Clone)]
+#[allow(dead_code)]
+struct Session {
+    controller: DeviceId,
+    host: DeviceId,
+    permissions: Permissions,
+}
+
 struct ServerState {
     identity: Arc<Identity>,
     registry: Registry,
+    sessions: RwLock<HashMap<SessionId, Session>>,
 }
 
 #[tokio::main]
@@ -74,6 +85,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(ServerState {
         identity,
         registry: Registry::new(),
+        sessions: RwLock::new(HashMap::new()),
     });
 
     loop {
@@ -167,10 +179,17 @@ async fn handle_bi(
             let response = Envelope::new(Message::Pong { nonce });
             write_envelope(send, &response).await?;
         }
+        Message::Connect {
+            target,
+            session,
+            permissions,
+        } => {
+            handle_connect(state, connection, send, target, session, permissions).await?;
+        }
         _ => {
             let response = Envelope::new(Message::Error {
                 code: ErrorCode::UNAUTHORIZED,
-                message: "faca hello/authenticate antes de outras mensagens".into(),
+                message: "mensagem nao permitida neste estado".into(),
             });
             write_envelope(send, &response).await?;
         }
@@ -282,6 +301,157 @@ async fn handle_hello(
         expires_in_secs: DEFAULT_REGISTRATION_TTL_SECS,
     });
     write_envelope(send, &ok).await?;
+    Ok(())
+}
+
+async fn handle_connect(
+    state: Arc<ServerState>,
+    connection: quinn::Connection,
+    send: &mut quinn::SendStream,
+    target: DeviceId,
+    session: SessionId,
+    permissions: Permissions,
+) -> Result<()> {
+    let stable_id = connection.stable_id();
+    let Some(controller) = state.registry.device_by_connection(stable_id).await else {
+        write_error(send, ErrorCode::UNAUTHORIZED, "nao autenticado").await?;
+        return Ok(());
+    };
+
+    let Some(host_reg) = state.registry.get(&target).await else {
+        write_error(send, ErrorCode::NOT_FOUND, "host nao encontrado ou offline").await?;
+        return Ok(());
+    };
+
+    if controller == target {
+        write_error(
+            send,
+            ErrorCode::BAD_SIGNATURE,
+            "nao pode conectar a si mesmo",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    {
+        let sessions = state.sessions.read().await;
+        if sessions.values().any(|s| s.host == target) {
+            write_error(send, ErrorCode::BUSY, "host ocupado").await?;
+            return Ok(());
+        }
+    }
+
+    let controller_reg = state
+        .registry
+        .get(&controller)
+        .await
+        .context("registro do controlador sumiu")?;
+
+    let (mut host_send, mut host_recv) = match host_reg.connection.open_bi().await {
+        Ok(s) => s,
+        Err(err) => {
+            write_error(
+                send,
+                ErrorCode::INTERNAL,
+                &format!("falha ao abrir stream: {err}"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let offer = Envelope::new(Message::ConnectOffer {
+        session,
+        from: controller,
+        from_key: controller_reg.public_key,
+        permissions,
+    });
+    if let Err(err) = write_envelope(&mut host_send, &offer).await {
+        write_error(
+            send,
+            ErrorCode::INTERNAL,
+            &format!("falha ao enviar offer: {err}"),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_envelope(&mut host_recv),
+    )
+    .await
+    {
+        Ok(Ok(env)) => env,
+        Ok(Err(err)) => {
+            write_error(
+                send,
+                ErrorCode::INTERNAL,
+                &format!("erro ao ler resposta: {err}"),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_error(send, ErrorCode::NOT_FOUND, "host nao respondeu a tempo").await?;
+            return Ok(());
+        }
+    };
+
+    match response.message {
+        Message::ConnectAccept { session: s } if s == session => {
+            state.sessions.write().await.insert(
+                session,
+                Session {
+                    controller,
+                    host: target,
+                    permissions,
+                },
+            );
+            let ready_to_controller = Envelope::new(Message::SessionReady {
+                session,
+                peer: target,
+                peer_key: host_reg.public_key,
+                role: SessionRole::Controller,
+                relay: None,
+            });
+            write_envelope(send, &ready_to_controller).await?;
+
+            let ready_to_host = Envelope::new(Message::SessionReady {
+                session,
+                peer: controller,
+                peer_key: controller_reg.public_key,
+                role: SessionRole::Host,
+                relay: None,
+            });
+            write_envelope(&mut host_send, &ready_to_host).await?;
+            host_send.finish().ok();
+        }
+        Message::ConnectReject { session: s, reason } if s == session => {
+            let rej = Envelope::new(Message::ConnectReject { session, reason });
+            write_envelope(send, &rej).await?;
+            host_send.finish().ok();
+        }
+        Message::Error { code, message } => {
+            let rej = Envelope::new(Message::ConnectReject {
+                session,
+                reason: RejectReason::Denied,
+            });
+            let _ = write_envelope(send, &rej).await;
+            tracing::debug!(?code, %message, "host respondeu erro");
+            host_send.finish().ok();
+        }
+        other => {
+            write_error(
+                send,
+                ErrorCode::MALFORMED,
+                &format!("resposta inesperada do host: {other:?}"),
+            )
+            .await?;
+            host_send.finish().ok();
+        }
+    }
+
     Ok(())
 }
 

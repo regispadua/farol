@@ -20,7 +20,7 @@ struct Args {
     #[arg(long, env = "FAROL_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
-    /// Registra este dispositivo no servidor.
+    /// Registra este dispositivo no servidor e aguarda conexoes.
     #[arg(long)]
     register: bool,
 
@@ -31,6 +31,10 @@ struct Args {
     /// Aceita certificado autoassinado (apenas desenvolvimento).
     #[arg(long)]
     insecure: bool,
+
+    /// Aceita todas as ofertas de conexao (fase 1D, sem prompt).
+    #[arg(long)]
+    accept_all: bool,
 
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
@@ -71,7 +75,9 @@ async fn main() -> Result<()> {
     }
 
     if args.register {
-        do_register(&args, &data_dir, &identity).await?;
+        let connection = do_register(&args, &data_dir, &identity).await?;
+        println!("aguardando ofertas de conexao (Ctrl+C para sair)");
+        listen_loop(connection, args.accept_all).await?;
         return Ok(());
     }
 
@@ -97,7 +103,7 @@ async fn do_register(
     args: &Args,
     data_dir: &Path,
     identity: &farol_core::crypto::Identity,
-) -> Result<()> {
+) -> Result<quinn::Connection> {
     let device = identity.public_key().device_id();
     let endpoint = quic::make_endpoint(args.insecure)?;
     let connection = quic::connect(&endpoint, args.server, "localhost").await?;
@@ -161,13 +167,93 @@ async fn do_register(
             println!("registrado: {device}");
             println!("servidor: {}", server_key.fingerprint());
             println!("expira_em_s: {expires_in_secs}");
-            Ok(())
+            Ok(connection)
         }
         Message::Error { code, message } => {
             bail!("servidor recusou ({:?}): {message}", code);
         }
         other => bail!("resposta inesperada: {other:?}"),
     }
+}
+
+async fn listen_loop(connection: quinn::Connection, accept_all: bool) -> Result<()> {
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("encerrando agente");
+                return Ok(());
+            }
+            stream = connection.accept_bi() => {
+                let (mut send, mut recv) = match stream {
+                    Ok(s) => s,
+                    Err(quinn::ConnectionError::ApplicationClosed(_)) => return Ok(()),
+                    Err(quinn::ConnectionError::ConnectionClosed(_)) => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = handle_server_stream(&mut send, &mut recv, accept_all).await {
+                        tracing::debug!(%err, "stream do servidor encerrado");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn handle_server_stream(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    accept_all: bool,
+) -> Result<()> {
+    let envelope = read_envelope(recv).await?;
+    envelope.validate()?;
+    match envelope.message {
+        Message::ConnectOffer {
+            session,
+            from,
+            from_key,
+            permissions,
+        } => {
+            tracing::info!(%session, %from, ?permissions, "oferta de conexao recebida");
+            println!(
+                "oferta: sessao={session} de={from} chave={}",
+                from_key.fingerprint()
+            );
+            let response = if accept_all {
+                println!("aceitando sessao {session}");
+                Envelope::new(Message::ConnectAccept { session })
+            } else {
+                println!("recusando sessao {session} (use --accept-all para aceitar)");
+                Envelope::new(Message::ConnectReject {
+                    session,
+                    reason: farol_core::protocol::RejectReason::Denied,
+                })
+            };
+            write_envelope(send, &response).await?;
+            // Se aceitou, servidor envia SessionReady no mesmo stream
+            if accept_all {
+                let ready = read_envelope(recv).await?;
+                ready.validate()?;
+                if let Message::SessionReady {
+                    session,
+                    peer,
+                    role,
+                    ..
+                } = ready.message
+                {
+                    println!("sessao pronta: {session} peer={peer} papel={role:?}");
+                }
+            }
+        }
+        Message::Ping { nonce } => {
+            write_envelope(send, &Envelope::new(Message::Pong { nonce })).await?;
+        }
+        other => {
+            tracing::debug!(?other, "mensagem ignorada");
+        }
+    }
+    send.finish().ok();
+    Ok(())
 }
 
 fn tofu_check(
