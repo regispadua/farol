@@ -1,5 +1,6 @@
 //! Agente residente do Farol.
 
+mod access_ctx;
 mod identity_store;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
@@ -48,6 +49,43 @@ struct Args {
     #[arg(long)]
     headless: bool,
 
+    /// Hash PHC Argon2id da senha de acesso nao assistido (gere com
+    /// `--hash-password`). Com ele, ofertas sao aceitas sem prompt, mas a
+    /// sessao so libera algo apos senha (e TOTP, se configurado) no tunel E2E.
+    #[arg(long, env = "FAROL_PASSWORD_HASH")]
+    password_hash: Option<String>,
+
+    /// Segredo TOTP base32 (segundo fator; gere com `--new-totp-secret`).
+    #[arg(long, env = "FAROL_TOTP_SECRET", hide_env_values = true)]
+    totp_secret: Option<String>,
+
+    /// ID de dispositivo permitido (repita para varios). Sem nenhum, qualquer
+    /// dispositivo pode tentar (sujeito a senha/TOTP).
+    #[arg(long = "allow-device")]
+    allow_device: Vec<String>,
+
+    /// Teto de permissoes por sessao: lista de view,input,clipboard,files,chat
+    /// ou `full`/`none`.
+    #[arg(long, default_value = "full")]
+    grant: String,
+
+    /// Tentativas de autenticacao antes de bloquear a sessao.
+    #[arg(long, default_value_t = farol_core::access::DEFAULT_MAX_AUTH_ATTEMPTS)]
+    max_auth_attempts: u32,
+
+    /// Arquivo da trilha de auditoria (JSON Lines encadeado por SHA-256).
+    /// Padrao: `<data-dir>/audit.jsonl`.
+    #[arg(long)]
+    audit_log: Option<PathBuf>,
+
+    /// Le a senha da entrada padrao, imprime o hash Argon2id e sai.
+    #[arg(long)]
+    hash_password: bool,
+
+    /// Gera um segredo TOTP novo, imprime a URI otpauth e sai.
+    #[arg(long)]
+    new_totp_secret: bool,
+
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
     log: String,
@@ -60,6 +98,25 @@ async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
+
+    if args.hash_password {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("falha ao ler senha da entrada padrao")?;
+        let password = line.trim_end_matches(['\r', '\n']);
+        println!("{}", farol_core::access::hash_password(password)?);
+        return Ok(());
+    }
+    if args.new_totp_secret {
+        let secret = farol_core::access::new_totp_secret()?;
+        println!("segredo: {secret}");
+        println!(
+            "uri    : {}",
+            farol_core::access::totp_uri(&secret, "agente")
+        );
+        return Ok(());
+    }
 
     let data_dir = args
         .data_dir
@@ -91,12 +148,14 @@ async fn main() -> Result<()> {
     }
 
     if args.register {
+        let ctx = std::sync::Arc::new(build_access_ctx(&args, &data_dir)?);
         let connection = do_register(&args, &data_dir, &identity).await?;
         println!("aguardando ofertas de conexao (Ctrl+C para sair)");
         listen_loop(
             connection,
             identity,
             notice_identity,
+            ctx,
             args.accept_all,
             args.headless,
         )
@@ -109,6 +168,46 @@ async fn main() -> Result<()> {
         .await
         .context("falha ao aguardar sinal de encerramento")?;
     Ok(())
+}
+
+fn build_access_ctx(args: &Args, data_dir: &Path) -> Result<access_ctx::AccessCtx> {
+    let mut allowed_devices = Vec::new();
+    for raw in &args.allow_device {
+        allowed_devices.push(
+            raw.parse::<farol_core::ids::DeviceId>()
+                .with_context(|| format!("--allow-device invalido: {raw}"))?,
+        );
+    }
+    if let Some(phc) = &args.password_hash
+        && !phc.starts_with("$argon2id$")
+    {
+        bail!("--password-hash precisa ser um hash PHC argon2id");
+    }
+    if let Some(secret) = &args.totp_secret {
+        // valida formato cedo (erro claro na partida, nao na primeira sessao)
+        farol_core::access::totp_code(secret, 0).context("--totp-secret invalido")?;
+    }
+    let policy = farol_core::access::AccessPolicy {
+        password_hash: args.password_hash.clone(),
+        totp_secret: args.totp_secret.clone(),
+        allowed_devices,
+        max_permissions: farol_core::protocol::Permissions::parse_list(&args.grant)
+            .context("--grant invalido")?,
+        max_auth_attempts: args.max_auth_attempts.max(1),
+    };
+    let audit_path = args
+        .audit_log
+        .clone()
+        .unwrap_or_else(|| data_dir.join("audit.jsonl"));
+    println!(
+        "Acesso      : auth={} totp={} allowlist={} teto={:?}",
+        policy.password_hash.is_some(),
+        policy.totp_secret.is_some(),
+        policy.allowed_devices.len(),
+        policy.max_permissions
+    );
+    println!("Auditoria   : {}", audit_path.display());
+    access_ctx::AccessCtx::new(policy, &audit_path)
 }
 
 fn init_tracing(level: &str) -> Result<()> {
@@ -225,10 +324,224 @@ async fn send_session_message(
     Ok(())
 }
 
+type Ciphers = tokio::sync::RwLock<
+    std::collections::HashMap<
+        farol_core::ids::SessionId,
+        farol_core::crypto::session::SessionCipher,
+    >,
+>;
+
+/// Envia uma mensagem de sessao se a cifra ainda existir.
+async fn send_to_session(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    msg: &farol_core::session_proto::SessionMessage,
+) -> Result<()> {
+    if let Some(cipher) = sessions.read().await.get(&session) {
+        send_session_message(conn, device, session, cipher, 1, msg).await?;
+    }
+    Ok(())
+}
+
+/// Fase 3/5: quadro de avisos assinado + manifesto de atualizacao anti-rollback.
+/// So e enviado a sessoes ja autenticadas.
+async fn send_notice_and_update(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    notice_identity: &farol_core::crypto::Identity,
+) -> Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut notice = farol_core::session_proto::SignedNotice {
+        id: format!("session-{session}"),
+        title: "Farol".into(),
+        body: "Sessao pronta; protocolo hibrido X25519 + ML-KEM-768".into(),
+        published_at: access_ctx::now_secs(),
+        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+    };
+    let payload = farol_core::ops::notice_signing_payload(&notice);
+    notice.signature = farol_core::crypto::SignatureBytes::from(notice_identity.sign(&payload));
+    let mut manifest = farol_core::session_proto::UpdateManifest {
+        version: version.into(),
+        min_version: version.into(),
+        sha256: farol_core::ops::sha256_bytes(b""),
+        url: String::new(),
+        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+    };
+    let update_payload = farol_core::ops::update_signing_payload(&manifest);
+    manifest.signature =
+        farol_core::crypto::SignatureBytes::from(notice_identity.sign(&update_payload));
+    send_to_session(
+        conn,
+        device,
+        session,
+        sessions,
+        &farol_core::session_proto::SessionMessage::NoticeBoard {
+            notices: vec![notice],
+        },
+    )
+    .await?;
+    send_to_session(
+        conn,
+        device,
+        session,
+        sessions,
+        &farol_core::session_proto::SessionMessage::UpdateAvailable { manifest },
+    )
+    .await
+}
+
+/// Fase 4: confere senha/TOTP recebidos no tunel E2E, audita e responde.
+#[allow(clippy::too_many_arguments)]
+async fn handle_access_auth(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    ctx: &access_ctx::AccessCtx,
+    notice_identity: &farol_core::crypto::Identity,
+    password: Option<&str>,
+    totp: Option<&str>,
+) -> Result<()> {
+    use farol_core::access::{AuditEvent, AuthOutcome};
+    use farol_core::session_proto::SessionMessage;
+    let now = access_ctx::now_secs();
+    let (outcome, peer, permissions) = {
+        let mut guard = ctx.sessions.write().await;
+        let Some(access) = guard.get_mut(&session) else {
+            tracing::warn!(%session, "AccessAuth para sessao desconhecida");
+            return Ok(());
+        };
+        let outcome = access.authenticate(&ctx.policy, password, totp, now);
+        (outcome, access.peer.to_string(), access.permissions)
+    };
+    match outcome {
+        AuthOutcome::Granted => {
+            println!("acesso concedido: sessao={session} permissoes={permissions:?}");
+            ctx.audit(AuditEvent::AuthSucceeded {
+                session: session.to_string(),
+                peer,
+            });
+            send_to_session(
+                conn,
+                device,
+                session,
+                sessions,
+                &SessionMessage::AccessResult {
+                    granted: true,
+                    permissions,
+                    reason: String::new(),
+                },
+            )
+            .await?;
+            send_notice_and_update(conn, device, session, sessions, notice_identity).await
+        }
+        AuthOutcome::Denied { reason, remaining } => {
+            println!("autenticacao recusada: sessao={session} ({reason}); restam {remaining}");
+            ctx.audit(AuditEvent::AuthFailed {
+                session: session.to_string(),
+                peer,
+                reason: reason.clone(),
+                locked_out: false,
+            });
+            send_to_session(
+                conn,
+                device,
+                session,
+                sessions,
+                &SessionMessage::AccessResult {
+                    granted: false,
+                    permissions: farol_core::protocol::Permissions::NONE,
+                    reason: format!("{reason}; tentativas restantes: {remaining}"),
+                },
+            )
+            .await
+        }
+        AuthOutcome::LockedOut => {
+            println!("autenticacao bloqueada: sessao={session} (tentativas esgotadas)");
+            ctx.audit(AuditEvent::AuthFailed {
+                session: session.to_string(),
+                peer,
+                reason: "tentativas esgotadas".into(),
+                locked_out: true,
+            });
+            send_to_session(
+                conn,
+                device,
+                session,
+                sessions,
+                &SessionMessage::AccessResult {
+                    granted: false,
+                    permissions: farol_core::protocol::Permissions::NONE,
+                    reason: "tentativas esgotadas; sessao encerrada".into(),
+                },
+            )
+            .await?;
+            sessions.write().await.remove(&session);
+            ctx.sessions.write().await.remove(&session);
+            Ok(())
+        }
+    }
+}
+
+/// Fase 4: so deixa passar mensagens de sessoes autenticadas e com permissao.
+async fn access_gate(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    ctx: &access_ctx::AccessCtx,
+    action: Option<farol_core::access::Action>,
+) -> Result<bool> {
+    let (allowed, authenticated, peer) = {
+        let guard = ctx.sessions.read().await;
+        match guard.get(&session) {
+            Some(a) => (
+                match action {
+                    Some(act) => a.permits(act),
+                    None => a.authenticated,
+                },
+                a.authenticated,
+                a.peer.to_string(),
+            ),
+            None => (false, false, "desconhecido".into()),
+        }
+    };
+    if allowed {
+        return Ok(true);
+    }
+    let label = match (action, authenticated) {
+        (Some(act), true) => format!("{act:?}").to_lowercase(),
+        (Some(act), false) => format!("{act:?} (nao autenticado)").to_lowercase(),
+        (None, _) => "mensagem (nao autenticado)".into(),
+    };
+    println!("permissao negada: sessao={session} acao={label}");
+    ctx.audit(farol_core::access::AuditEvent::PermissionDenied {
+        session: session.to_string(),
+        peer,
+        action: label,
+    });
+    if let Some(action) = action {
+        send_to_session(
+            conn,
+            device,
+            session,
+            sessions,
+            &farol_core::session_proto::SessionMessage::PermissionDenied { action },
+        )
+        .await?;
+    }
+    Ok(false)
+}
+
 async fn listen_loop(
     connection: quinn::Connection,
     identity: std::sync::Arc<farol_core::crypto::Identity>,
     notice_identity: std::sync::Arc<farol_core::crypto::Identity>,
+    ctx: std::sync::Arc<access_ctx::AccessCtx>,
     accept_all: bool,
     headless: bool,
 ) -> Result<()> {
@@ -267,8 +580,9 @@ async fn listen_loop(
                 let notice_identity = notice_identity.clone();
                 let sessions = sessions.clone();
                 let file_receivers = file_receivers.clone();
+                let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless).await {
+                    if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &ctx, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless).await {
                         tracing::warn!(%err, "stream do servidor encerrado");
                         println!("stream do servidor encerrado: {err}");
                     }
@@ -283,6 +597,7 @@ async fn handle_server_stream(
     conn: &quinn::Connection,
     identity: std::sync::Arc<farol_core::crypto::Identity>,
     notice_identity: std::sync::Arc<farol_core::crypto::Identity>,
+    ctx: &access_ctx::AccessCtx,
     sessions: &tokio::sync::RwLock<
         std::collections::HashMap<
             farol_core::ids::SessionId,
@@ -318,7 +633,22 @@ async fn handle_server_stream(
                 "oferta: sessao={session} de={from} chave={}",
                 from_key.fingerprint()
             );
-            let eph = if accept_all {
+            // Fase 4: allowlist primeiro; depois acesso nao assistido (senha/TOTP)
+            // ou aceite explicito (`--accept-all`).
+            let reject_reason = if !ctx.policy.device_allowed(&from) {
+                Some((
+                    farol_core::protocol::RejectReason::Unauthorized,
+                    "dispositivo fora da lista de permitidos",
+                ))
+            } else if !(accept_all || ctx.policy.requires_auth()) {
+                Some((
+                    farol_core::protocol::RejectReason::Denied,
+                    "sem --accept-all e sem senha de acesso nao assistido",
+                ))
+            } else {
+                None
+            };
+            let eph = if reject_reason.is_none() {
                 Some(farol_core::crypto::session::EphemeralKeyPair::generate()?)
             } else {
                 None
@@ -342,11 +672,15 @@ async fn handle_server_stream(
                     candidates,
                 })
             } else {
-                println!("recusando sessao {session} (use --accept-all para aceitar)");
-                Envelope::new(Message::ConnectReject {
-                    session,
-                    reason: farol_core::protocol::RejectReason::Denied,
-                })
+                let (reason, why) = reject_reason
+                    .unwrap_or((farol_core::protocol::RejectReason::Denied, "recusado"));
+                println!("recusando sessao {session}: {why}");
+                ctx.audit(farol_core::access::AuditEvent::ConnectionRejected {
+                    session: session.to_string(),
+                    peer: from.to_string(),
+                    reason: why.into(),
+                });
+                Envelope::new(Message::ConnectReject { session, reason })
             };
             tracing::warn!("ConnectAccept: enviando resposta");
             println!("ConnectAccept: enviando resposta");
@@ -394,55 +728,21 @@ async fn handle_server_stream(
                     sessions.write().await.insert(session, cipher);
                     println!("sessao pronta: {session} peer={peer} papel={role:?}");
 
-                    // Fase 3/4 ponta a ponta: quadro de avisos assinado + atualização anti-rollback.
-                    let version = env!("CARGO_PKG_VERSION");
-                    let mut notice = farol_core::session_proto::SignedNotice {
-                        id: format!("session-{session}"),
-                        title: "Farol".into(),
-                        body: "Sessao pronta; protocolo hibrido X25519 + ML-KEM-768".into(),
-                        published_at: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
-                    };
-                    let payload = farol_core::ops::notice_signing_payload(&notice);
-                    notice.signature =
-                        farol_core::crypto::SignatureBytes::from(notice_identity.sign(&payload));
-                    let mut manifest = farol_core::session_proto::UpdateManifest {
-                        version: version.into(),
-                        min_version: version.into(),
-                        sha256: farol_core::ops::sha256_bytes(b""),
-                        url: String::new(),
-                        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
-                    };
-                    let update_payload = farol_core::ops::update_signing_payload(&manifest);
-                    manifest.signature = farol_core::crypto::SignatureBytes::from(
-                        notice_identity.sign(&update_payload),
-                    );
-                    if let Some(cipher) = sessions.read().await.get(&session) {
-                        send_session_message(
-                            conn,
-                            device,
-                            session,
-                            cipher,
-                            1,
-                            &farol_core::session_proto::SessionMessage::NoticeBoard {
-                                notices: vec![notice],
-                            },
-                        )
-                        .await?;
-                        send_session_message(
-                            conn,
-                            device,
-                            session,
-                            cipher,
-                            2,
-                            &farol_core::session_proto::SessionMessage::UpdateAvailable {
-                                manifest,
-                            },
-                        )
-                        .await?;
+                    let access =
+                        farol_core::access::SessionAccess::new(&ctx.policy, from, permissions);
+                    let authenticated = access.authenticated;
+                    ctx.audit(farol_core::access::AuditEvent::ConnectionAccepted {
+                        session: session.to_string(),
+                        peer: from.to_string(),
+                        permissions: access.permissions,
+                        requires_auth: !authenticated,
+                    });
+                    ctx.sessions.write().await.insert(session, access);
+                    if authenticated {
+                        send_notice_and_update(conn, device, session, sessions, &notice_identity)
+                            .await?;
+                    } else {
+                        println!("sessao {session}: aguardando autenticacao (senha/TOTP)");
                     }
                 }
             }
@@ -462,6 +762,36 @@ async fn handle_server_stream(
                 cipher.decrypt(seq, &payload)?
             };
             if let Ok(smsg) = farol_core::session_proto::SessionMessage::decode(&pt) {
+                if let farol_core::session_proto::SessionMessage::AccessAuth { password, totp } =
+                    &smsg
+                {
+                    handle_access_auth(
+                        conn,
+                        device,
+                        session,
+                        sessions,
+                        ctx,
+                        &notice_identity,
+                        password.as_deref(),
+                        totp.as_deref(),
+                    )
+                    .await?;
+                    send.finish().ok();
+                    return Ok(());
+                }
+                if !access_gate(
+                    conn,
+                    device,
+                    session,
+                    sessions,
+                    ctx,
+                    access_ctx::action_for(&smsg),
+                )
+                .await?
+                {
+                    send.finish().ok();
+                    return Ok(());
+                }
                 match smsg {
                     farol_core::session_proto::SessionMessage::QualityConfig { codec, .. } => {
                         use crate::media::ScreenCapturer;
@@ -660,11 +990,29 @@ async fn handle_server_stream(
                                 .unwrap_or("arquivo");
                             let path = dir.join(format!("{transfer_id}-{safe_name}"));
                             match std::fs::write(&path, &data) {
-                                Ok(()) => println!(
-                                    "arquivo recebido: {} bytes sha256 ok -> {}",
-                                    data.len(),
-                                    path.display()
-                                ),
+                                Ok(()) => {
+                                    println!(
+                                        "arquivo recebido: {} bytes sha256 ok -> {}",
+                                        data.len(),
+                                        path.display()
+                                    );
+                                    let peer = ctx
+                                        .sessions
+                                        .read()
+                                        .await
+                                        .get(&session)
+                                        .map(|a| a.peer.to_string())
+                                        .unwrap_or_default();
+                                    ctx.audit(farol_core::access::AuditEvent::FileReceived {
+                                        session: session.to_string(),
+                                        peer,
+                                        name: safe_name.to_string(),
+                                        size: data.len() as u64,
+                                        sha256: farol_core::access::hex_lower(
+                                            &farol_core::ops::sha256_bytes(&data),
+                                        ),
+                                    });
+                                }
                                 Err(err) => tracing::warn!(%err, "falha ao gravar arquivo"),
                             }
                         }
@@ -677,6 +1025,10 @@ async fn handle_server_stream(
                         tracing::debug!(?other, "mensagem de sessao recebida");
                     }
                 }
+                send.finish().ok();
+                return Ok(());
+            }
+            if !access_gate(conn, device, session, sessions, ctx, None).await? {
                 send.finish().ok();
                 return Ok(());
             }

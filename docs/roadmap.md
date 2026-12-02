@@ -34,10 +34,17 @@
 
 ## Fase 4 - Acesso governado
 
-- [ ] Acesso nao assistido com senha Argon2id
-- [ ] TOTP
-- [ ] Permissoes por sessao e lista de dispositivos permitidos
-- [ ] Auditoria de conexoes e transferencias
+- [x] Acesso nao assistido com senha Argon2id (m=19 MiB, t=2, p=1; hash PHC; `--hash-password`)
+- [x] TOTP RFC 6238 (SHA-1, 6 digitos, 30 s, tolerancia +-1 janela; vetores da RFC testados)
+- [x] Credenciais trafegam so no tunel E2E (`AccessAuth`/`AccessResult`); servidor nao as ve
+- [x] Bloqueio por tentativas (`--max-auth-attempts`, padrao 3)
+- [x] Permissoes por sessao (teto `--grant`, intersecao com o pedido) e `PermissionDenied`
+- [x] Lista de dispositivos permitidos (`--allow-device`, recusa `Unauthorized`)
+- [x] Auditoria de conexoes, autenticacao, negacoes e arquivos recebidos (JSON Lines encadeado por SHA-256; agente recusa iniciar com trilha adulterada)
+- [x] Validado: testes unitarios em `farol-core`/`farol-agent` e E2E `tests/fase4.rs`
+- [ ] Selar hash/segredo TOTP no SO (DPAPI / Secret Service); hoje vem de argumento/variavel de ambiente
+- [ ] Prompt de aceite na tela do host (GUI) e politicas por dispositivo
+- [ ] Rate limit/bloqueio por dispositivo entre sessoes (hoje o bloqueio e por sessao)
 
 ## Fase 5 - Operacao
 

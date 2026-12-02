@@ -23,6 +23,10 @@ thiserror.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+argon2.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+subtle.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

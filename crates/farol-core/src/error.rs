@@ -30,6 +30,10 @@ pub enum Error {
     #[error("identificador invalido: {0}")]
     InvalidId(String),
 
+    /// Acesso negado pela politica do host (Fase 4).
+    #[error("acesso negado: {0}")]
+    AccessDenied(String),
+
     /// Falha ao serializar ou desserializar.
     #[error("erro de codificacao: {0}")]
     Codec(#[from] serde_json::Error),

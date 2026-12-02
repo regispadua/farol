@@ -241,6 +241,31 @@ pub enum SessionMessage {
         /// Manifesto assinado.
         manifest: UpdateManifest,
     },
+    /// Credenciais de acesso nao assistido (Fase 4). Viaja so dentro do
+    /// tunel E2E: o servidor de sinalizacao nunca ve senha nem TOTP.
+    AccessAuth {
+        /// Senha de acesso nao assistido.
+        #[serde(default)]
+        password: Option<String>,
+        /// Codigo TOTP atual.
+        #[serde(default)]
+        totp: Option<String>,
+    },
+    /// Resposta do host a [`SessionMessage::AccessAuth`] (Fase 4).
+    AccessResult {
+        /// Se o acesso foi concedido.
+        granted: bool,
+        /// Permissoes efetivas da sessao.
+        permissions: crate::protocol::Permissions,
+        /// Motivo legivel quando recusado.
+        #[serde(default)]
+        reason: String,
+    },
+    /// O host bloqueou uma acao por permissao ou autenticacao (Fase 4).
+    PermissionDenied {
+        /// Acao bloqueada.
+        action: crate::access::Action,
+    },
 }
 
 impl SessionMessage {
@@ -510,6 +535,34 @@ mod tests {
         assert_eq!(
             SessionMessage::decode(&audio.encode().unwrap()).unwrap(),
             audio
+        );
+    }
+
+    #[test]
+    fn acesso_fase4_ida_e_volta() {
+        let auth = SessionMessage::AccessAuth {
+            password: Some("s".into()),
+            totp: Some("123456".into()),
+        };
+        assert_eq!(
+            SessionMessage::decode(&auth.encode().unwrap()).unwrap(),
+            auth
+        );
+        let result = SessionMessage::AccessResult {
+            granted: true,
+            permissions: crate::protocol::Permissions::VIEW_ONLY,
+            reason: String::new(),
+        };
+        assert_eq!(
+            SessionMessage::decode(&result.encode().unwrap()).unwrap(),
+            result
+        );
+        let denied = SessionMessage::PermissionDenied {
+            action: crate::access::Action::Files,
+        };
+        assert_eq!(
+            SessionMessage::decode(&denied.encode().unwrap()).unwrap(),
+            denied
         );
     }
 }

@@ -25,9 +25,27 @@ atualizacao nem decifra sessoes passadas.
 ## Armazenamento local
 
 - Semente Ed25519: `identity.key`, 32 bytes, permissao `0600` no Unix.
-- Windows: DPAPI (fase 4).
-- Senha de acesso nao assistido: Argon2id com sal por dispositivo.
-- Segredo TOTP: selado pelo SO, nunca em texto claro no banco do servidor.
+- Windows: DPAPI (pendente).
+- Senha de acesso nao assistido: Argon2id (m=19 MiB, t=2, p=1) com sal aleatorio de 16 bytes,
+  formato PHC; so `argon2id` e aceito. **Implementado e testado.**
+- Segredo TOTP (RFC 6238): comparacao em tempo constante, tolerancia de +-1 janela.
+  **Implementado e testado.** Hoje o hash e o segredo chegam ao agente por argumento ou
+  variavel de ambiente (`FAROL_PASSWORD_HASH`, `FAROL_TOTP_SECRET`); selar no SO e pendente.
+- Credenciais do controlador (`AccessAuth`) viajam so dentro do tunel E2E; o servidor de
+  sinalizacao nunca ve senha nem codigo. Antes de autenticar, toda mensagem da sessao e
+  descartada e auditada.
+
+## Acesso governado (Fase 4)
+
+- Allowlist de dispositivos no host (`--allow-device`): fora dela, `ConnectReject Unauthorized`.
+- Permissoes efetivas = pedido do controlador ∩ teto do host (`--grant`); acao fora do teto
+  gera `PermissionDenied` e registro de auditoria.
+- Bloqueio da sessao apos `--max-auth-attempts` falhas (padrao 3).
+- Auditoria em `<data-dir>/audit.jsonl` (ou `--audit-log`): JSON Lines, cada registro encadeado
+  ao anterior por SHA-256; edicao, remocao ou reordenacao e detectada e o agente nao inicia
+  com trilha adulterada. Senhas e codigos nunca sao gravados.
+- Limite: a cadeia detecta adulteracao, mas quem controla o disco pode apagar o arquivo inteiro;
+  envio da trilha para coletor externo e pendente.
 
 ## Atualizacao
 

@@ -113,6 +113,21 @@ entre tipos de mensagem.
 6. Dentro do relay, `payload` e opaco e criptografado ponta a ponta (fase 1G).
 7. Qualquer lado encerra com `bye`.
 
+### Acesso governado (Fase 4, implementado e testado)
+
+- No passo 3 o host recusa com `connect_reject { reason: unauthorized }` se o
+  controlador estiver fora da lista de permitidos, e com `denied` se nao houver
+  `--accept-all` nem senha de acesso nao assistido.
+- Com senha/TOTP configurados, a primeira mensagem de sessao (dentro do tunel
+  E2E) deve ser `access_auth { password?, totp? }`. O host responde
+  `access_result { granted, permissions, reason }`. Ate `granted = true`, toda
+  outra mensagem e descartada e auditada; aviso e manifesto de atualizacao so
+  sao enviados depois.
+- `permissions` efetivas = pedido ∩ teto do host. Mensagem fora do teto gera
+  `permission_denied { action }` (`view`, `input`, `clipboard`, `files`, `chat`).
+- Apos `max_auth_attempts` falhas, `access_result` com `granted = false` e o
+  host descarta a cifra da sessao.
+
 ## 6. Keepalive e expiracao
 
 - Registro sem atividade expira (padrao sugerido: 45s).

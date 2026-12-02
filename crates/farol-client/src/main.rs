@@ -45,6 +45,15 @@ struct Args {
     #[arg(long)]
     send_file: Option<PathBuf>,
 
+    /// Senha de acesso nao assistido do host (enviada so dentro do tunel E2E).
+    /// Prefira a variavel de ambiente para nao expor no historico do shell.
+    #[arg(long, env = "FAROL_ACCESS_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+
+    /// Codigo TOTP atual do host (segundo fator).
+    #[arg(long, env = "FAROL_ACCESS_TOTP", hide_env_values = true)]
+    totp: Option<String>,
+
     /// Endereco do servidor de sinalizacao.
     #[arg(long, default_value = "127.0.0.1:47800", env = "FAROL_SERVER")]
     server: SocketAddr,
@@ -262,6 +271,49 @@ async fn wait_file_ack(
     }
 }
 
+/// Aguarda `AccessResult` do host; falha se recusado ou sem resposta.
+async fn wait_access_result(
+    connection: &quinn::Connection,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    session: farol_core::ids::SessionId,
+) -> Result<farol_core::protocol::Permissions> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("timeout aguardando resultado da autenticacao");
+        }
+        match tokio::time::timeout(remaining, connection.accept_bi()).await {
+            Ok(Ok((mut s, mut r))) => {
+                let env = read_envelope(&mut r).await?;
+                s.finish().ok();
+                if let Message::Relay {
+                    session: relay_session,
+                    seq,
+                    payload,
+                    ..
+                } = env.message
+                    && relay_session == session
+                    && let Ok(farol_core::session_proto::SessionMessage::AccessResult {
+                        granted,
+                        permissions,
+                        reason,
+                    }) = farol_core::session_proto::SessionMessage::decode(
+                        &cipher.decrypt(seq, &payload)?,
+                    )
+                {
+                    if granted {
+                        return Ok(permissions);
+                    }
+                    bail!("acesso negado pelo host: {reason}");
+                }
+            }
+            Ok(Err(err)) => bail!("conexao encerrada aguardando autenticacao: {err}"),
+            Err(_) => bail!("timeout aguardando resultado da autenticacao"),
+        }
+    }
+}
+
 async fn send_session_message(
     connection: &quinn::Connection,
     device: DeviceId,
@@ -358,6 +410,24 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                 println!("caminho: direto ({addr})");
             } else {
                 println!("caminho: relay");
+            }
+
+            // Fase 4: autentica no host antes de qualquer outra mensagem.
+            if args.password.is_some() || args.totp.is_some() {
+                send_session_message(
+                    &connection,
+                    device,
+                    s,
+                    &cipher,
+                    1,
+                    &farol_core::session_proto::SessionMessage::AccessAuth {
+                        password: args.password.clone(),
+                        totp: args.totp.clone(),
+                    },
+                )
+                .await?;
+                let permissions = wait_access_result(&connection, &cipher, s).await?;
+                println!("acesso concedido: permissoes={permissions:?}");
             }
 
             if args.test_screen {
@@ -492,6 +562,9 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                                 data.len()
                                             );
                                         }
+                                        farol_core::session_proto::SessionMessage::PermissionDenied {
+                                            action,
+                                        } => println!("permissao negada pelo host: {action:?}"),
                                         _ => {}
                                     }
                                 }
