@@ -13,10 +13,10 @@ categories.workspace = true
 [dependencies]
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-rand_core.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

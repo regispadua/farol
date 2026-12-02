@@ -10,7 +10,6 @@ use std::fmt;
 
 use data_encoding::HEXLOWER;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use rand_core::OsRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -33,10 +32,20 @@ pub struct Identity {
 
 impl Identity {
     /// Gera uma identidade nova com o gerador do sistema.
+    ///
+    /// A semente vem de `getrandom`, que no Windows usa `BCryptGenRandom` e no
+    /// Linux `getrandom(2)`. Se o sistema nao conseguir fornecer entropia,
+    /// abortar e a unica opcao segura.
     pub fn generate() -> Self {
-        Self {
-            signing: SigningKey::generate(&mut OsRng),
+        let mut seed = [0u8; KEY_LEN];
+        if getrandom::fill(&mut seed).is_err() {
+            std::process::abort();
         }
+        let identity = Self {
+            signing: SigningKey::from_bytes(&seed),
+        };
+        seed.fill(0);
+        identity
     }
 
     /// Reconstroi a identidade a partir do segredo salvo em disco.

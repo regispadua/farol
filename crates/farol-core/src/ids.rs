@@ -31,9 +31,12 @@ impl DeviceId {
 
     /// Sorteia um identificador novo com o gerador do sistema.
     pub fn random() -> Self {
-        use rand_core::{OsRng, RngCore};
         let mut bytes = [0u8; DEVICE_ID_LEN];
-        OsRng.fill_bytes(&mut bytes);
+        if getrandom::fill(&mut bytes).is_err() {
+            // O gerador do sistema falhar significa que nao ha como gerar
+            // segredo com seguranca; abortar e melhor que repetir um ID.
+            std::process::abort();
+        }
         Self(bytes)
     }
 }

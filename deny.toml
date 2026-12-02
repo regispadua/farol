@@ -7,15 +7,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # RUSTSEC-2026-0620: falha de multiplicacao escalar no backend AVX-512 do
-    # curve25519-dalek. O backend so e ativado em nightly com
-    # `curve25519_dalek_backend="unstable_avx512"` ou com
-    # `target-cpu=native` num alvo AVX-512. Compilamos em stable, no backend
-    # serial/simd, entao nao somos afetados. Revisar quando o ed25519-dalek
-    # passar a aceitar curve25519-dalek >= 4.2.
-    "RUSTSEC-2026-0620",
-]
+ignore = []
 
 [licenses]
 version = 2
