@@ -1,7 +1,6 @@
 //! Cliente controlador do Farol.
 
 mod identity_store;
-mod quic;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -70,9 +69,27 @@ struct Args {
     #[arg(long, env = "FAROL_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
-    /// Aceita certificado autoassinado (apenas desenvolvimento).
+    /// Modo de desenvolvimento/TOFU legado: NAO verifica o certificado TLS
+    /// do QUIC (a autenticidade do servidor vem so do HelloAck assinado).
     #[arg(long)]
     insecure: bool,
+
+    /// CA (PEM) do certificado QUIC do servidor. Sem ela (e sem
+    /// `--insecure`), o certificado e validado contra as raizes do sistema.
+    #[arg(long, env = "FAROL_QUIC_CA")]
+    quic_ca: Option<PathBuf>,
+
+    /// Nome (SAN DNS ou IP) esperado no certificado QUIC. Padrao: IP de `--server`.
+    #[arg(long, env = "FAROL_QUIC_NAME")]
+    quic_name: Option<String>,
+
+    /// Nao tenta caminho direto P2P (usa so o relay do servidor).
+    #[arg(long)]
+    no_p2p: bool,
+
+    /// Prazo da tentativa de hole punching antes de cair para o relay (ms).
+    #[arg(long, default_value_t = 2000)]
+    p2p_timeout_ms: u64,
 
     /// Fallback WSS (`host`, `host:porta`; sem porta usa 443) quando QUIC/UDP
     /// estiver bloqueado.
@@ -225,8 +242,28 @@ fn stage_update(
     farol_update::stage(manifest, maintainer, current, dir, opts)
 }
 
+/// Verdadeiro quando a sinalizacao caiu para o WSS (UDP bloqueado): nesse caso
+/// nem se tenta o caminho direto P2P.
+static VIA_WSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Verificacao TLS do QUIC a partir das opcoes.
+fn quic_tls(args: &Args) -> Result<farol_net::tls::QuicTls> {
+    farol_net::tls::QuicTls::from_options(
+        args.quic_ca.as_deref(),
+        args.quic_name.as_deref(),
+        args.server,
+        args.insecure,
+    )
+}
+
+fn make_endpoint(args: &Args) -> Result<quinn::Endpoint> {
+    farol_net::tls::client_endpoint(&quic_tls(args)?)
+}
+
 /// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
 async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
+    let tls = quic_tls(args)?;
+    println!("QUIC TLS: {}", tls.describe());
     let wss = match args.wss.as_deref() {
         Some(text) => Some((
             farol_wss::parse_wss_target(text)?,
@@ -242,17 +279,22 @@ async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn
     let (connection, transport) = farol_wss::connect_with_fallback(
         endpoint,
         args.server,
+        tls.server_name(),
         wss,
         args.force_wss,
         std::time::Duration::from_millis(args.quic_timeout_ms),
     )
     .await?;
     println!("transporte: {transport}");
+    VIA_WSS.store(
+        matches!(transport, farol_wss::Transport::Wss(_)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(connection)
 }
 
 async fn do_ping(args: &Args) -> Result<()> {
-    let endpoint = quic::make_endpoint(args.insecure)?;
+    let endpoint = make_endpoint(args)?;
     let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let envelope = Envelope::new(Message::Ping { nonce: 42 });
@@ -290,7 +332,7 @@ async fn authenticate(
         println!("Identidade criada: {device}");
     }
 
-    let endpoint = quic::make_endpoint(args.insecure)?;
+    let endpoint = make_endpoint(args)?;
     let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
 
@@ -360,7 +402,7 @@ async fn authenticate(
 }
 
 async fn wait_file_ack(
-    connection: &quinn::Connection,
+    connection: &Link,
     cipher: &farol_core::crypto::session::SessionCipher,
     session: farol_core::ids::SessionId,
     transfer_id: u64,
@@ -403,7 +445,7 @@ async fn wait_file_ack(
 
 /// Aguarda `AccessResult` do host; falha se recusado ou sem resposta.
 async fn wait_access_result(
-    connection: &quinn::Connection,
+    connection: &Link,
     cipher: &farol_core::crypto::session::SessionCipher,
     session: farol_core::ids::SessionId,
 ) -> Result<farol_core::protocol::Permissions> {
@@ -445,7 +487,7 @@ async fn wait_access_result(
 }
 
 async fn send_session_message(
-    connection: &quinn::Connection,
+    connection: &Link,
     device: DeviceId,
     session: farol_core::ids::SessionId,
     cipher: &farol_core::crypto::session::SessionCipher,
@@ -469,6 +511,57 @@ async fn send_session_message(
     Ok(())
 }
 
+/// Caminhos de uma sessao: relay pelo servidor e, se estabelecido, QUIC
+/// direto P2P. Envia pelo direto quando ativo; recebe pelos dois (o host pode
+/// ter mandado algo pelo relay antes de o direto subir).
+#[derive(Clone)]
+struct Link {
+    server: quinn::Connection,
+    direct: Option<quinn::Connection>,
+}
+
+impl Link {
+    fn sender(&self) -> &quinn::Connection {
+        match &self.direct {
+            Some(d) if d.close_reason().is_none() => d,
+            _ => &self.server,
+        }
+    }
+
+    async fn open_bi(
+        &self,
+    ) -> std::result::Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
+        self.sender().open_bi().await
+    }
+
+    async fn accept_bi(
+        &self,
+    ) -> std::result::Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
+        match &self.direct {
+            Some(d) if d.close_reason().is_none() => tokio::select! {
+                r = self.server.accept_bi() => r,
+                r = d.accept_bi() => match r {
+                    Ok(streams) => Ok(streams),
+                    // caminho direto caiu: segue so pelo relay
+                    Err(_) => self.server.accept_bi().await,
+                },
+            },
+            _ => self.server.accept_bi().await,
+        }
+    }
+}
+
+/// Fecha o QUIC direto ao fim da sessao (sucesso ou erro).
+struct CloseDirect(Option<quinn::Connection>);
+
+impl Drop for CloseDirect {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 {
+            c.close(0u32.into(), b"fim");
+        }
+    }
+}
+
 async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
     let (connection, device, _server_key) = authenticate(args).await?;
     let result = run_connect(args, target, &connection, device).await;
@@ -488,11 +581,16 @@ async fn run_connect(
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
     let eph = farol_core::crypto::session::EphemeralKeyPair::generate()?;
-    let p2p_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
+    // Fase 7: socket do caminho direto, aberto antes do Connect para anunciar
+    // o candidato local; sem P2P (opcao ou sinalizacao via WSS), nada e aberto.
+    let p2p_sock = if args.no_p2p || VIA_WSS.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        farol_net::p2p::bind().await.ok()
+    };
     let candidates = p2p_sock
         .as_ref()
-        .and_then(|s| s.local_addr().ok())
-        .map(|a| vec![a.to_string()])
+        .map(|sock| farol_net::p2p::local_candidates(sock, args.server))
         .unwrap_or_default();
     let msg = Envelope::new(Message::Connect {
         target,
@@ -516,6 +614,7 @@ async fn run_connect(
             peer_ephemeral_key,
             peer_ml_kem_ciphertext,
             peer_candidates,
+            punch,
             ..
         } if s == session => {
             let ml_kem_shared = eph.decapsulate_ml_kem(&peer_ml_kem_ciphertext)?;
@@ -525,37 +624,46 @@ async fn run_connect(
             };
             let cipher = eph.derive_cipher_hybrid(&peer_ephemeral_key, &ml_kem_shared, &s, true);
             let update_opts = update_fetch_options(args)?;
-            let mut direct_addr = None;
-            if let Some(ref sock) = p2p_sock
-                && !peer_candidates.is_empty()
-                && let Ok(probe) = cipher.encrypt(0, b"farol-p2p-probe")
-            {
-                for cand in &peer_candidates {
-                    if let Ok(addr) = cand.parse::<SocketAddr>() {
-                        let _ = sock.send_to(&probe, addr).await;
+            // Fase 7: hole punching coordenado pelo servidor antes do relay.
+            let direct = match p2p_sock {
+                Some(sock) => {
+                    let cfg = farol_net::p2p::PunchConfig {
+                        session: s,
+                        rendezvous: punch.map(|o| {
+                            (std::net::SocketAddr::new(args.server.ip(), o.port), o.token)
+                        }),
+                        peer_candidates: farol_net::p2p::parse_candidates(&peer_candidates),
+                        timeout: std::time::Duration::from_millis(args.p2p_timeout_ms),
+                    };
+                    match farol_net::p2p::connect_controller(sock, cfg, cipher.p2p_key()).await {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            println!("p2p: indisponivel ({err:#}); usando relay");
+                            None
+                        }
                     }
                 }
-                let mut buf = [0u8; 512];
-                if let Ok(Ok((n, from_addr))) = tokio::time::timeout(
-                    std::time::Duration::from_millis(300),
-                    sock.recv_from(&mut buf),
-                )
-                .await
-                    && let Ok(pt) = cipher.decrypt(0, &buf[..n])
-                    && pt == b"farol-p2p-ack"
-                {
-                    direct_addr = Some(from_addr);
-                }
-            }
+                None => None,
+            };
             println!("sessao pronta: {s}");
             println!("peer: {peer}");
             println!("peer_key: {}", peer_key.fingerprint());
             println!("papel: {role:?}");
-            if let Some(addr) = direct_addr {
-                println!("caminho: direto ({addr})");
+            if let Some(d) = &direct {
+                if let Some(r) = d.report.reflexive {
+                    println!("p2p: endereco publico observado pelo servidor: {r}");
+                }
+                println!("caminho: direto p2p ({})", d.remote);
             } else {
                 println!("caminho: relay");
             }
+            let link = Link {
+                server: connection.clone(),
+                direct: direct.as_ref().map(|d| d.connection.clone()),
+            };
+            let _close_direct = CloseDirect(link.direct.clone());
+            let _direct = direct;
+            let connection = &link;
 
             // Fase 4: autentica no host antes de qualquer outra mensagem.
             if args.password.is_some() || args.totp.is_some() {

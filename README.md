@@ -96,10 +96,10 @@ cargo run -p farol-server -- --bind 127.0.0.1:47800
 | Fase | Entrega | Estado |
 |---|---|---|
 | 0 | Repositorio, licenca, protocolo, identidade, CI | concluida |
-| 1 | Sinalizacao, P2P e relay com QUIC | em andamento (relay ok; hole punching pendente) |
+| 1 | Sinalizacao, P2P e relay com QUIC | relay, TLS verificado no QUIC e hole punching coordenado entregues e testados (loopback); NAT real nao validado |
 | 2 | Captura e controle de tela Windows/Linux | planejado |
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
-| 4 | Acesso nao assistido, 2FA, auditoria | nucleo entregue e testado (Rust puro); selagem no SO e GUI pendentes |
+| 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; GUI pendente |
 | 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (download HTTPS, aplicar/reverter com `farol-update`), WSS 443 com TLS verificado entregues e testados; 443 no Linux documentada (nao validada); instaladores pendentes |
 | 6 | Wayland, multi-monitor, modo privacidade, gravacao | planejado |
 

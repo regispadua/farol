@@ -8,9 +8,27 @@ atualizacao assinada. Estado de validacao no fim do documento.
 | Porta | Protocolo | Uso |
 |---|---|---|
 | 47800 | UDP | QUIC: sinalizacao, relay e sessao (caminho preferido) |
+| 47801 | UDP | encontro P2P (hole punching); `--punch-bind`, `--no-punch` |
 | 443 | TCP | WSS: o mesmo QUIC tunelado quando UDP esta bloqueado |
 
-Firewall (exemplo `ufw`): `sudo ufw allow 47800/udp && sudo ufw allow 443/tcp`.
+Firewall (exemplo `ufw`):
+`sudo ufw allow 47800:47801/udp && sudo ufw allow 443/tcp`.
+
+## 1b. TLS do QUIC
+
+```sh
+farol-server --bind 0.0.0.0:47800 \
+  --quic-cert /etc/farol/fullchain.pem --quic-key /etc/farol/privkey.pem
+# cliente/agente (sem --insecure)
+farol-client --connect <ID> --server 203.0.113.10:47800 --quic-name farol.exemplo.com
+farol-agent --register --server 203.0.113.10:47800 --quic-ca /etc/farol/ca.pem --quic-name farol.exemplo.com
+```
+
+- Sem `--quic-cert`, o servidor reaproveita `--wss-cert/--wss-key` (a unidade systemd
+  de `deploy/` ja cobre os dois); sem nenhum, autoassinado (so desenvolvimento).
+- Sem `--quic-ca`, o certificado e validado contra as raizes do sistema (bom para
+  Let's Encrypt). O nome padrao e o IP de `--server`; com DNS, informe `--quic-name`.
+- `--insecure` so para desenvolvimento: desliga a verificacao (TOFU legado).
 
 ## 2. TLS do WSS
 
@@ -28,15 +46,15 @@ Cliente e agente:
 
 ```sh
 farol-client --connect <ID> --server srv:47800 --wss farol.exemplo.com \
-  --wss-ca /etc/farol/ca.pem --wss-name farol.exemplo.com --insecure
+  --wss-ca /etc/farol/ca.pem --wss-name farol.exemplo.com \
+  --quic-ca /etc/farol/ca.pem --quic-name farol.exemplo.com
 ```
 
 - `--wss-ca`: CA(s) em PEM que assinam o certificado do WSS. Com ela o TLS do WSS
   e **verificado** (cadeia + nome); certificado de outra CA ou nome diferente e recusado.
 - `--wss-name`: nome esperado no certificado (padrao: host de `--wss`).
-- `--insecure` continua necessario **para o QUIC** (verificacao do certificado QUIC
-  pendente). A identidade do servidor no QUIC e garantida por HelloAck assinado +
-  TOFU; o conteudo da sessao e cifrado ponta a ponta (X25519 + ML-KEM-768).
+- O QUIC que passa por dentro do WSS tem o proprio TLS verificado (`--quic-ca/--quic-name`,
+  secao 1b); o conteudo da sessao e cifrado ponta a ponta (X25519 + ML-KEM-768).
 - Sem `--wss-ca` e sem `--insecure`, o WSS e recusado.
 
 ## 3. Porta 443 no Linux
@@ -140,4 +158,6 @@ farol-agent --data-dir /var/lib/farol --allow-device <ID> --register --server <h
 | WSS com certificado PEM e TLS verificado (CA + nome) | sim | unitario `farol-wss` + E2E |
 | WSS na porta 443 real | sim (Windows) | teste manual da Fase 5 |
 | Porta 443 no Linux via systemd/setcap/proxy | **nao** | sem ambiente Linux nesta validacao |
-| Verificacao do certificado QUIC | **nao implementado** | `--insecure` ainda exigido |
+| Verificacao do certificado QUIC (CA valida aceita; CA errada, nome divergente, sem CA recusados) | sim | unitario `farol-net` + E2E `tests/fase7_tls_p2p.rs` |
+| Hole punching coordenado, QUIC direto e fallback para relay | sim (loopback) | unitario `farol-net` + E2E `tests/fase7_tls_p2p.rs` |
+| Hole punching atraves de NAT real / IPv6 | **nao** | sem ambiente com NAT nesta validacao |

@@ -5,6 +5,8 @@
 | Ativo | Ameaca | Contramedida |
 |---|---|---|
 | Conteudo da sessao | bisbilhoteiro na rede, relay malicioso | E2E com chaves efemeras; relay so encaminha |
+| Servidor de sinalizacao | servidor falso / MITM no QUIC | TLS do QUIC verificado (CA + nome); HelloAck assinado + TOFU |
+| Caminho direto P2P | par falso, MITM, reflexo/replay de sondas | sondas seladas com chave da sessao, cert efemero fixado, vinculo por exportador TLS |
 | Identidade do dispositivo | servidor de sinalizacao comprometido | ID derivado da chave; assinatura no handshake |
 | Credencial de acesso | forca bruta, vazamento de disco | Argon2id, TOTP, segredo protegido pelo SO |
 | Atualizacao | pacote trocado, downgrade | assinatura Ed25519, versao minima, rollback |
@@ -58,10 +60,10 @@ atualizacao nem decifra sessoes passadas.
 - O agente apenas repassa avisos/manifesto ja assinados; quem verifica e o cliente.
 - Atualizacao nunca e executada automaticamente: o pacote so e gravado depois de
   assinatura, anti-rollback, versao minima e SHA-256 conferidos.
-- WSS na 443: o TLS externo serve para atravessar firewall/proxy. Enquanto a
-  verificacao de certificado nao existe (`--insecure`), a autenticidade do servidor
-  vem do QUIC interno (HelloAck assinado + TOFU) e o conteudo da sessao continua
-  cifrado ponta a ponta; o operador do WSS ve so datagramas QUIC cifrados.
+- WSS na 443: o TLS externo serve para atravessar firewall/proxy; o QUIC interno
+  (com seu proprio TLS verificado, ver abaixo) segue de ponta a ponta ate o
+  servidor e o conteudo da sessao continua cifrado E2E; o operador do WSS ve so
+  datagramas QUIC cifrados.
 - Porta 443 no Linux exige `CAP_NET_BIND_SERVICE` (ou proxy reverso).
 - TLS do WSS pode ser verificado (`--wss-ca` + `--wss-name`) com certificado real no
   servidor (`--wss-cert/--wss-key`); detalhes em `docs/operacao.md`.
@@ -71,6 +73,36 @@ atualizacao nem decifra sessoes passadas.
   novo e reverte sozinha se o teste falhar. O teste de saude executa o binario **ja
   verificado**, so quando o administrador pede `apply`. A maior versao aplicada vira piso
   persistente do anti-rollback; `rollback` local nao baixa esse piso.
+
+## TLS do QUIC (Fase 7)
+
+- Servidor: `--quic-cert/--quic-key` (PEM); sem eles reaproveita `--wss-cert/--wss-key`;
+  sem nenhum, certificado autoassinado so para desenvolvimento.
+- Cliente/agente validam cadeia + nome: `--quic-ca` (CA propria) ou raizes do sistema;
+  nome = `--quic-name` ou o IP de `--server` (SAN IP). TLS 1.3 apenas.
+  CA errada, nome divergente ou autoassinado sem `--insecure` sao recusados no handshake.
+- `--insecure` permanece como modo **explicito** de desenvolvimento/TOFU legado (o
+  agente/cliente avisa "INSEGURO" na partida); a identidade do servidor entao depende
+  so do HelloAck assinado + TOFU.
+- **Implementado e testado** (unitario `farol-net` + E2E `tests/fase7_tls_p2p.rs`).
+
+## Caminho direto P2P (Fase 7)
+
+- Ponto de encontro UDP so responde a token de sessao valido (16 bytes aleatorios por
+  papel, entregue pelo QUIC autenticado); resposta pequena, sem amplificacao para
+  desconhecidos; entradas expiram em 120 s.
+- Sondas e confirmacoes sao seladas com chave P2P derivada da chave E2E (nonce
+  aleatorio, direcao no AAD). A sonda P2P antiga, que reusava o nonce 0 da cifra da
+  sessao nas duas mensagens, foi removida.
+- QUIC direto: certificado efemero do host fixado por SHA-256 (enviado selado) e
+  assinatura do handshake TLS 1.3 conferida; o controlador prova a chave E2E selando o
+  exportador TLS da conexao, entao um MITM nao consegue repassar. O host so aceita
+  envelopes `relay` da propria sessao pelo caminho direto.
+- Conteudo continua cifrado E2E como no relay; o caminho direto expoe o IP publico de
+  cada lado ao outro (como em qualquer P2P). `--no-p2p` (cliente/agente) e
+  `--no-punch` (servidor) desligam.
+- Limite: um atacante no caminho que copie o token pode atrapalhar o encontro (cai no
+  relay), mas nao estabelece sessao. Validado so em loopback; NAT real nao validado.
 
 ## Acesso governado (Fase 4)
 

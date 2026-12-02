@@ -48,6 +48,25 @@ struct Args {
     #[arg(long, env = "FAROL_WSS_KEY", requires = "wss_cert")]
     wss_key: Option<PathBuf>,
 
+    /// Certificado TLS (PEM, com cadeia) do QUIC. Sem ele, reaproveita
+    /// `--wss-cert`; sem nenhum, autoassinado (desenvolvimento: clientes
+    /// precisam de `--insecure`).
+    #[arg(long, env = "FAROL_QUIC_CERT", requires = "quic_key")]
+    quic_cert: Option<PathBuf>,
+
+    /// Chave privada (PEM) do certificado QUIC.
+    #[arg(long, env = "FAROL_QUIC_KEY", requires = "quic_cert")]
+    quic_key: Option<PathBuf>,
+
+    /// Endereco UDP do ponto de encontro do hole punching P2P.
+    /// Padrao: IP de `--bind` com a porta seguinte (ex.: 47801).
+    #[arg(long, env = "FAROL_PUNCH_BIND")]
+    punch_bind: Option<SocketAddr>,
+
+    /// Desliga o ponto de encontro P2P (pares ainda tentam candidatos locais).
+    #[arg(long)]
+    no_punch: bool,
+
     /// Diretorio de dados (identidade do servidor).
     #[arg(long, env = "FAROL_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -69,6 +88,8 @@ struct ServerState {
     identity: Arc<Identity>,
     registry: Registry,
     sessions: RwLock<HashMap<SessionId, Session>>,
+    /// Ponto de encontro do hole punching e a porta UDP anunciada.
+    rendezvous: Option<(Arc<farol_net::p2p::Rendezvous>, u16)>,
 }
 
 #[tokio::main]
@@ -95,8 +116,55 @@ async fn main() -> Result<()> {
         "farol-server iniciando"
     );
 
-    let server = quic::QuicServer::bind(args.bind)?;
+    let (quic_certs, quic_key) = match (
+        &args.quic_cert,
+        &args.quic_key,
+        &args.wss_cert,
+        &args.wss_key,
+    ) {
+        (Some(cert), Some(key), _, _) | (None, None, Some(cert), Some(key)) => {
+            println!("QUIC TLS: certificado {}", cert.display());
+            (
+                farol_wss::load_pem_certs(cert)?,
+                farol_wss::load_pem_key(key)?,
+            )
+        }
+        _ => {
+            println!(
+                "QUIC TLS: autoassinado (desenvolvimento; use --quic-cert/--quic-key; clientes precisam de --insecure)"
+            );
+            let (certs, key) = quic::self_signed_cert()?;
+            (certs, key.into())
+        }
+    };
+    let server = quic::QuicServer::bind(args.bind, quic_certs, quic_key)?;
     tracing::info!(address = %server.local_addr()?, "escutando QUIC");
+
+    // Fase 7: ponto de encontro UDP do hole punching (porta seguinte a do QUIC).
+    let rendezvous = if args.no_punch {
+        println!("Encontro P2P: desligado (--no-punch)");
+        None
+    } else {
+        let quic_addr = server.local_addr()?;
+        let punch_addr = args.punch_bind.unwrap_or_else(|| {
+            SocketAddr::new(quic_addr.ip(), quic_addr.port().wrapping_add(1).max(1))
+        });
+        match tokio::net::UdpSocket::bind(punch_addr).await {
+            Ok(sock) => {
+                let port = sock.local_addr()?.port();
+                println!("Encontro P2P: {}", sock.local_addr()?);
+                let rv = farol_net::p2p::Rendezvous::new();
+                tokio::spawn(rv.clone().serve(sock));
+                Some((rv, port))
+            }
+            Err(err) => {
+                println!(
+                    "Encontro P2P: indisponivel em {punch_addr} ({err}); pares usam so candidatos locais/relay"
+                );
+                None
+            }
+        }
+    };
 
     // Fase 5: fallback WSS (TCP/443) que tunela os mesmos datagramas QUIC.
     if args.wss || args.wss_bind.is_some() {
@@ -143,6 +211,7 @@ async fn main() -> Result<()> {
         identity,
         registry: Registry::new(),
         sessions: RwLock::new(HashMap::new()),
+        rendezvous,
     });
 
     // Tarefa de limpeza de TTL a cada 10 segundos
@@ -412,7 +481,7 @@ async fn handle_connect(
     permissions: Permissions,
     controller_ephemeral_key: [u8; 32],
     controller_ml_kem_public_key: Vec<u8>,
-    mut controller_candidates: Vec<String>,
+    controller_candidates: Vec<String>,
 ) -> Result<()> {
     let stable_id = connection.stable_id();
     let Some(controller) = state.registry.device_by_connection(stable_id).await else {
@@ -517,17 +586,21 @@ async fn handle_connect(
             session: s,
             ephemeral_key: host_ephemeral_key,
             ml_kem_ciphertext: host_ml_kem_ciphertext,
-            candidates: mut host_candidates,
+            candidates: host_candidates,
         } if s == session => {
             tracing::warn!(%session, "ConnectAccept recebido");
-            let ctrl_obs = controller_reg.connection.remote_address().to_string();
-            if !controller_candidates.contains(&ctrl_obs) {
-                controller_candidates.push(ctrl_obs);
-            }
-            let host_obs = host_reg.connection.remote_address().to_string();
-            if !host_candidates.contains(&host_obs) {
-                host_candidates.push(host_obs);
-            }
+            // Fase 7: tokens do encontro P2P (um por papel); o endereco publico de
+            // cada lado e observado no proprio socket UDP do P2P, nao no QUIC.
+            let punch = state
+                .rendezvous
+                .as_ref()
+                .and_then(|(rv, port)| rv.register(session).ok().map(|tokens| (tokens, *port)));
+            let offer = |role: usize| {
+                punch.map(|(tokens, port)| farol_core::protocol::PunchOffer {
+                    port,
+                    token: tokens[role],
+                })
+            };
             state.sessions.write().await.insert(
                 session,
                 Session {
@@ -545,6 +618,7 @@ async fn handle_connect(
                 peer_ephemeral_key: host_ephemeral_key,
                 peer_ml_kem_ciphertext: host_ml_kem_ciphertext.clone(),
                 peer_candidates: host_candidates,
+                punch: offer(farol_net::p2p::CONTROLLER),
             });
             write_envelope(send, &ready_to_controller).await?;
 
@@ -557,6 +631,7 @@ async fn handle_connect(
                 peer_ephemeral_key: controller_ephemeral_key,
                 peer_ml_kem_ciphertext: host_ml_kem_ciphertext,
                 peer_candidates: controller_candidates,
+                punch: offer(farol_net::p2p::HOST),
             });
             write_envelope(&mut host_send, &ready_to_host).await?;
             host_send.finish().ok();

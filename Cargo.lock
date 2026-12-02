@@ -726,6 +726,7 @@ dependencies = [
  "anyhow",
  "clap",
  "farol-core",
+ "farol-net",
  "farol-update",
  "farol-vault",
  "farol-wss",
@@ -748,6 +749,7 @@ dependencies = [
  "bytes",
  "clap",
  "farol-core",
+ "farol-net",
  "farol-update",
  "farol-wss",
  "getrandom 0.4.3",
@@ -781,6 +783,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "farol-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "farol-core",
+ "farol-wss",
+ "getrandom 0.4.3",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "farol-server"
 version = "0.1.0"
 dependencies = [
@@ -789,6 +808,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "farol-core",
+ "farol-net",
  "farol-wss",
  "getrandom 0.4.3",
  "quinn",

@@ -13,7 +13,12 @@
 
 - [x] Servidor de sinalizacao QUIC com registro de IDs
 - [x] Handshake com desafio assinado e nonces
-- [~] Hole punching e relay quando o caminho direto falha (relay ok, hole punching pendente)
+- [x] Hole punching UDP coordenado pelo servidor (ponto de encontro `farol-net`, porta do
+  QUIC + 1) e QUIC direto controlador <-> host com certificado efemero fixado e vinculo a
+  chave E2E; fallback automatico para o relay no prazo (`--p2p-timeout-ms`, `--no-p2p`).
+  Validado em unitarios e E2E `tests/fase7_tls_p2p.rs` **em loopback**
+- [ ] Hole punching atraves de NAT real (cone/simetrico) e IPv6: **nao validado** (sem
+  ambiente com NAT nesta rodada); NAT simetrico tende a cair no relay
 - [x] Troca de chaves hibrida X25519 + ML-KEM-768 (implementada + teste unitario)
 - [x] Teste de integracao: dois processos, uma sessao de controle
 
@@ -62,7 +67,10 @@
 - [x] Aplicacao com backup, teste de saude e reversao automatica; `rollback` manual; anti-rollback persistente (`farol-update`) - validado no Windows
 - [x] TLS do WSS com certificado PEM real (`--wss-cert/--wss-key`) e verificacao por CA + nome no cliente/agente (`--wss-ca/--wss-name`)
 - [x] Porta 443 no Linux: guia `docs/operacao.md` e unidade `deploy/systemd/farol-server.service` (CAP_NET_BIND_SERVICE) - **nao validado em Linux**
-- [ ] Verificacao do certificado QUIC por CA ou pin (hoje `--insecure`; servidor autenticado por HelloAck assinado + TOFU)
+- [x] Verificacao do certificado QUIC: servidor com `--quic-cert/--quic-key` (ou reaproveita
+  `--wss-cert/--wss-key`); cliente/agente validam cadeia + nome com `--quic-ca/--quic-name`
+  ou raizes do sistema. `--insecure` vira modo explicito de desenvolvimento/TOFU legado.
+  CA valida aceita, CA errada/nome divergente/sem CA recusados em unitarios e E2E
 - [ ] Atualizacao automatica do agente em execucao (hoje `farol-update` e acionado pelo administrador)
 - [ ] Instaladores MSI e pacotes deb/rpm
 

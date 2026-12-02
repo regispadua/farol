@@ -178,6 +178,10 @@ pub enum Message {
         /// Candidatos de endereco UDP do par remoto para tentativa direta.
         #[serde(default)]
         peer_candidates: Vec<String>,
+        /// Coordenacao de hole punching (porta UDP de encontro + token deste
+        /// lado). Ausente em servidores antigos ou com encontro desligado.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        punch: Option<PunchOffer>,
     },
     /// Frame repassado pelo relay. O servidor nao decifra `payload`.
     Relay {
@@ -259,6 +263,20 @@ impl Permissions {
         files: true,
         chat: true,
     };
+}
+
+/// Dados para o hole punching coordenado pelo servidor (Fase 7).
+///
+/// O par envia `FPH1 || sessao || token` da mesma porta UDP que anunciou como
+/// candidata para `porta` no IP do servidor; o servidor responde com o
+/// endereco publico observado de cada lado. O token so trafega dentro do
+/// QUIC autenticado e identifica o papel (controlador ou host).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PunchOffer {
+    /// Porta UDP do ponto de encontro no servidor.
+    pub port: u16,
+    /// Token aleatorio de 16 bytes deste lado.
+    pub token: [u8; 16],
 }
 
 /// Motivo de recusa de uma conexao.
@@ -500,6 +518,10 @@ mod tests {
             peer_ephemeral_key: [3u8; 32],
             peer_ml_kem_ciphertext: vec![],
             peer_candidates: vec!["127.0.0.1:50001".into()],
+            punch: Some(PunchOffer {
+                port: 47801,
+                token: [9u8; 16],
+            }),
         });
         let decoded = Envelope::decode(&ready.encode().expect("codifica")).expect("decodifica");
         assert_eq!(ready.message, decoded.message);

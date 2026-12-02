@@ -1,0 +1,24 @@
+[package]
+name = "farol-net"
+description = "Rede do Farol: TLS verificado no QUIC e caminho direto P2P com hole punching coordenado."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+farol-core.workspace = true
+farol-wss.workspace = true
+getrandom.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true

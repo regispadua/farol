@@ -406,6 +406,7 @@ pub async fn start_client_bridge(target: SocketAddr, tls_mode: &ClientTls) -> Re
 pub async fn connect_with_fallback(
     endpoint: &quinn::Endpoint,
     server: SocketAddr,
+    server_name: &str,
     wss: Option<(SocketAddr, ClientTls)>,
     force_wss: bool,
     quic_timeout: Duration,
@@ -414,7 +415,7 @@ pub async fn connect_with_fallback(
     if !force_wss {
         let attempt = async {
             endpoint
-                .connect(server, "localhost")
+                .connect(server, server_name)
                 .context("falha ao iniciar conexao QUIC")?
                 .await
                 .context("falha ao concluir handshake QUIC")
@@ -437,7 +438,7 @@ pub async fn connect_with_fallback(
     let local = start_client_bridge(target, &tls_mode).await?;
     let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         endpoint
-            .connect(local, "localhost")
+            .connect(local, server_name)
             .context("falha ao iniciar QUIC pelo WSS")?
             .await
             .context("falha no handshake QUIC pelo WSS")
@@ -552,6 +553,7 @@ mod tests {
         let err = connect_with_fallback(
             &endpoint,
             blocked_addr,
+            "localhost",
             None,
             false,
             Duration::from_millis(300),

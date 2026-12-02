@@ -7,7 +7,6 @@ mod identity_store;
 mod linux_media;
 #[allow(dead_code)]
 mod media;
-mod quic;
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 mod windows_media;
@@ -37,9 +36,27 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:47800", env = "FAROL_SERVER")]
     server: SocketAddr,
 
-    /// Aceita certificado autoassinado (apenas desenvolvimento).
+    /// Modo de desenvolvimento/TOFU legado: NAO verifica o certificado TLS
+    /// do QUIC (a autenticidade do servidor vem so do HelloAck assinado).
     #[arg(long)]
     insecure: bool,
+
+    /// CA (PEM) do certificado QUIC do servidor. Sem ela (e sem
+    /// `--insecure`), o certificado e validado contra as raizes do sistema.
+    #[arg(long, env = "FAROL_QUIC_CA")]
+    quic_ca: Option<PathBuf>,
+
+    /// Nome (SAN DNS ou IP) esperado no certificado QUIC. Padrao: IP de `--server`.
+    #[arg(long, env = "FAROL_QUIC_NAME")]
+    quic_name: Option<String>,
+
+    /// Nao participa de caminho direto P2P (so relay do servidor).
+    #[arg(long)]
+    no_p2p: bool,
+
+    /// Prazo da fase de sondas do hole punching (ms).
+    #[arg(long, default_value_t = 2000)]
+    p2p_timeout_ms: u64,
 
     /// Fallback WSS (`host`, `host:porta`; sem porta usa 443) quando QUIC/UDP
     /// estiver bloqueado.
@@ -225,6 +242,12 @@ async fn main() -> Result<()> {
     }
 
     if args.register {
+        if !args.no_p2p {
+            let _ = P2P_SETTINGS.set(P2pSettings {
+                server: args.server,
+                timeout: std::time::Duration::from_millis(args.p2p_timeout_ms),
+            });
+        }
         let ctx = std::sync::Arc::new(build_access_ctx(&args, &data_dir)?);
         load_publications(&args)?;
         let connection = do_register(&args, &data_dir, &identity).await?;
@@ -295,7 +318,94 @@ fn load_publications(args: &Args) -> Result<()> {
 }
 
 /// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
+/// Verdadeiro quando a sinalizacao caiu para o WSS (UDP bloqueado).
+static VIA_WSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Configuracao do caminho direto (ausente com `--no-p2p`).
+struct P2pSettings {
+    server: SocketAddr,
+    timeout: std::time::Duration,
+}
+
+static P2P_SETTINGS: std::sync::OnceLock<P2pSettings> = std::sync::OnceLock::new();
+
+/// Caminhos diretos ativos por sessao (o envio prefere o direto).
+static P2P_LINKS: std::sync::LazyLock<
+    std::sync::RwLock<
+        std::collections::HashMap<farol_core::ids::SessionId, farol_net::p2p::Direct>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Avisa o `listen_loop` de um caminho direto novo (para atender seus streams).
+static P2P_EVENTS: std::sync::OnceLock<
+    tokio::sync::mpsc::UnboundedSender<(farol_core::ids::SessionId, quinn::Connection)>,
+> = std::sync::OnceLock::new();
+
+fn p2p_settings() -> Option<&'static P2pSettings> {
+    if VIA_WSS.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        P2P_SETTINGS.get()
+    }
+}
+
+/// Conexao para enviar mensagens da sessao: QUIC direto se ativo, senao relay.
+fn session_conn(
+    fallback: &quinn::Connection,
+    session: farol_core::ids::SessionId,
+) -> quinn::Connection {
+    P2P_LINKS
+        .read()
+        .ok()
+        .and_then(|m| {
+            m.get(&session)
+                .filter(|d| d.connection.close_reason().is_none())
+                .map(|d| d.connection.clone())
+        })
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn register_p2p(session: farol_core::ids::SessionId, direct: farol_net::p2p::Direct) {
+    let conn = direct.connection.clone();
+    if let Ok(mut m) = P2P_LINKS.write() {
+        m.insert(session, direct);
+    }
+    if let Some(tx) = P2P_EVENTS.get() {
+        let _ = tx.send((session, conn));
+    }
+}
+
+fn unregister_p2p(session: farol_core::ids::SessionId, stable_id: usize) {
+    if let Ok(mut m) = P2P_LINKS.write()
+        && m.get(&session)
+            .is_some_and(|d| d.connection.stable_id() == stable_id)
+    {
+        m.remove(&session);
+    }
+}
+
+/// Encerra o caminho direto de uma sessao descartada.
+fn drop_p2p(session: farol_core::ids::SessionId) {
+    if let Ok(mut m) = P2P_LINKS.write()
+        && let Some(d) = m.remove(&session)
+    {
+        d.connection.close(0u32.into(), b"sessao encerrada");
+    }
+}
+
+/// Verificacao TLS do QUIC a partir das opcoes.
+fn quic_tls(args: &Args) -> Result<farol_net::tls::QuicTls> {
+    farol_net::tls::QuicTls::from_options(
+        args.quic_ca.as_deref(),
+        args.quic_name.as_deref(),
+        args.server,
+        args.insecure,
+    )
+}
+
 async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
+    let tls = quic_tls(args)?;
+    println!("QUIC TLS: {}", tls.describe());
     let wss = match args.wss.as_deref() {
         Some(text) => Some((
             farol_wss::parse_wss_target(text)?,
@@ -311,12 +421,17 @@ async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn
     let (connection, transport) = farol_wss::connect_with_fallback(
         endpoint,
         args.server,
+        tls.server_name(),
         wss,
         args.force_wss,
         std::time::Duration::from_millis(args.quic_timeout_ms),
     )
     .await?;
     println!("transporte: {transport}");
+    VIA_WSS.store(
+        matches!(transport, farol_wss::Transport::Wss(_)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(connection)
 }
 
@@ -465,7 +580,7 @@ async fn do_register(
     identity: &farol_core::crypto::Identity,
 ) -> Result<quinn::Connection> {
     let device = identity.public_key().device_id();
-    let endpoint = quic::make_endpoint(args.insecure)?;
+    let endpoint = farol_net::tls::client_endpoint(&quic_tls(args)?)?;
     let connection = connect_server(args, &endpoint).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
 
@@ -554,7 +669,7 @@ async fn send_session_message(
         payload,
     });
     resp.encode()?; // garante `Envelope::encode(...).len() < MAX_CONTROL_FRAME`
-    if let Ok((mut s, mut r)) = conn.open_bi().await {
+    if let Ok((mut s, mut r)) = session_conn(conn, session).open_bi().await {
         let _ = write_envelope(&mut s, &resp).await;
         let _ = s.finish();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), r.read_to_end(256)).await;
@@ -788,6 +903,7 @@ async fn end_locked_session(
     .await?;
     sessions.write().await.remove(&session);
     ctx.sessions.write().await.remove(&session);
+    drop_p2p(session);
     Ok(())
 }
 
@@ -862,11 +978,38 @@ async fn listen_loop(
             std::collections::HashMap<u64, farol_core::session_proto::FileReceiver>,
         >,
     > = Default::default();
+    let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = P2P_EVENTS.set(p2p_tx);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("encerrando agente");
                 return Ok(());
+            }
+            Some((p2p_session, p2p_conn)) = p2p_rx.recv() => {
+                let identity = identity.clone();
+                let notice_identity = notice_identity.clone();
+                let sessions = sessions.clone();
+                let file_receivers = file_receivers.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = p2p_conn.accept_bi().await {
+                        println!("p2p: stream recebido sessao={p2p_session}");
+                        let conn = p2p_conn.clone();
+                        let identity = identity.clone();
+                        let notice_identity = notice_identity.clone();
+                        let sessions = sessions.clone();
+                        let file_receivers = file_receivers.clone();
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &ctx, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless, Some(p2p_session)).await {
+                                tracing::warn!(%err, "stream p2p encerrado");
+                            }
+                        });
+                    }
+                    unregister_p2p(p2p_session, p2p_conn.stable_id());
+                    println!("p2p: caminho direto encerrado sessao={p2p_session}");
+                });
             }
             stream = connection.accept_bi() => {
                 let (mut send, mut recv) = match stream {
@@ -886,7 +1029,7 @@ async fn listen_loop(
                 let file_receivers = file_receivers.clone();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &ctx, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless).await {
+                    if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &ctx, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless, None).await {
                         tracing::warn!(%err, "stream do servidor encerrado");
                         println!("stream do servidor encerrado: {err}");
                     }
@@ -915,10 +1058,18 @@ async fn handle_server_stream(
     recv: &mut quinn::RecvStream,
     accept_all: bool,
     headless: bool,
+    p2p_session: Option<farol_core::ids::SessionId>,
 ) -> Result<()> {
     let device = identity.public_key().device_id();
     let envelope = read_envelope(recv).await?;
     envelope.validate()?;
+    // No QUIC direto so vale `Relay` da propria sessao (oferta/ping so pelo servidor).
+    if let Some(expected) = p2p_session
+        && !matches!(&envelope.message, Message::Relay { session, .. } if *session == expected)
+    {
+        tracing::warn!(%expected, "p2p: mensagem fora da sessao descartada");
+        return Ok(());
+    }
     tracing::warn!(message = ?envelope.message, "read_envelope: mensagem recebida");
     println!("read_envelope: mensagem recebida {:?}", envelope.message);
     match envelope.message {
@@ -962,12 +1113,15 @@ async fn handle_server_stream(
             } else {
                 None
             };
-            let p2p_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
-            let candidates = p2p_sock
-                .as_ref()
-                .and_then(|s| s.local_addr().ok())
-                .map(|a| vec![a.to_string()])
-                .unwrap_or_default();
+            // Fase 7: socket do caminho direto (so para sessao aceita e P2P ligado).
+            let p2p_sock = match p2p_settings() {
+                Some(_) if reject_reason.is_none() => farol_net::p2p::bind().await.ok(),
+                _ => None,
+            };
+            let candidates = match (&p2p_sock, p2p_settings()) {
+                (Some(sock), Some(cfg)) => farol_net::p2p::local_candidates(sock, cfg.server),
+                _ => Vec::new(),
+            };
             let mut ml_kem_shared = [0u8; 32];
             let response = if let Some(ref eph) = eph {
                 println!("aceitando sessao {session}");
@@ -1004,6 +1158,8 @@ async fn handle_server_stream(
                     peer,
                     role,
                     peer_ephemeral_key,
+                    peer_candidates,
+                    punch,
                     ..
                 } = ready.message
                 {
@@ -1014,23 +1170,34 @@ async fn handle_server_stream(
                     };
                     let cipher =
                         eph.derive_cipher_hybrid(&key_to_use, &ml_kem_shared, &session, false);
-                    if let Some(sock) = p2p_sock {
-                        let probe_cipher =
-                            eph.derive_cipher_hybrid(&key_to_use, &ml_kem_shared, &session, false);
+                    // Fase 7: hole punching coordenado; enquanto nao sobe (ou se
+                    // falhar), a sessao segue pelo relay do servidor.
+                    if let (Some(sock), Some(settings)) = (p2p_sock, p2p_settings()) {
+                        let cfg = farol_net::p2p::PunchConfig {
+                            session,
+                            rendezvous: punch
+                                .map(|o| (SocketAddr::new(settings.server.ip(), o.port), o.token)),
+                            peer_candidates: farol_net::p2p::parse_candidates(&peer_candidates),
+                            timeout: settings.timeout,
+                        };
+                        let key = cipher.p2p_key();
                         tokio::spawn(async move {
-                            let mut buf = [0u8; 512];
-                            let deadline =
-                                tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                            while let Ok(Ok((n, addr))) =
-                                tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
-                            {
-                                if let Ok(pt) = probe_cipher.decrypt(0, &buf[..n])
-                                    && pt == b"farol-p2p-probe"
-                                    && let Ok(ack) = probe_cipher.encrypt(0, b"farol-p2p-ack")
-                                {
-                                    let _ = sock.send_to(&ack, addr).await;
-                                    break;
+                            match farol_net::p2p::accept_host(sock, cfg, key).await {
+                                Ok(direct) => {
+                                    if let Some(r) = direct.report.reflexive {
+                                        println!(
+                                            "p2p: endereco publico observado pelo servidor: {r}"
+                                        );
+                                    }
+                                    println!(
+                                        "p2p: conexao direta sessao={session} remoto={}",
+                                        direct.remote
+                                    );
+                                    register_p2p(session, direct);
                                 }
+                                Err(err) => println!(
+                                    "p2p: sem caminho direto sessao={session} ({err:#}); usando relay"
+                                ),
                             }
                         });
                     }
@@ -1175,7 +1342,8 @@ async fn handle_server_stream(
                                 );
                                 continue;
                             }
-                            if let Ok((mut s, mut r)) = conn.open_bi().await {
+                            if let Ok((mut s, mut r)) = session_conn(conn, session).open_bi().await
+                            {
                                 let _ = write_envelope(&mut s, &resp).await;
                                 let _ = s.finish();
                                 let _ = tokio::time::timeout(
@@ -1357,7 +1525,7 @@ async fn handle_server_stream(
                     seq: relay_seq,
                     payload: reply_ct,
                 });
-                if let Ok((mut s, mut r)) = conn.open_bi().await {
+                if let Ok((mut s, mut r)) = session_conn(conn, session).open_bi().await {
                     let _ = write_envelope(&mut s, &echo).await;
                     let _ = s.finish();
                     let _ =

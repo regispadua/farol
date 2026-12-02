@@ -105,14 +105,7 @@ impl EphemeralKeyPair {
         let mut raw_key = Zeroizing::new([0u8; 32]);
         raw_key.copy_from_slice(&digest);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*raw_key));
-        let (tx_dir, rx_dir) = if is_controller { (1, 2) } else { (2, 1) };
-        SessionCipher {
-            cipher,
-            tx_dir,
-            rx_dir,
-            tx_seq: std::sync::atomic::AtomicU64::new(1),
-        }
+        SessionCipher::from_raw_key(&raw_key, is_controller)
     }
 
     /// Deriva a cifra hibrida: `X25519 || ML-KEM-768 || SessionId`.
@@ -139,14 +132,7 @@ impl EphemeralKeyPair {
         let mut raw_key = Zeroizing::new([0u8; 32]);
         raw_key.copy_from_slice(&digest);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*raw_key));
-        let (tx_dir, rx_dir) = if is_controller { (1, 2) } else { (2, 1) };
-        SessionCipher {
-            cipher,
-            tx_dir,
-            rx_dir,
-            tx_seq: std::sync::atomic::AtomicU64::new(1),
-        }
+        SessionCipher::from_raw_key(&raw_key, is_controller)
     }
 }
 
@@ -156,9 +142,95 @@ pub struct SessionCipher {
     tx_dir: u8,
     rx_dir: u8,
     tx_seq: std::sync::atomic::AtomicU64,
+    p2p: P2pKey,
+}
+
+/// Chave dedicada ao estabelecimento do caminho direto (hole punching):
+/// derivada da chave de sessao com separacao de dominio, nonce aleatorio de
+/// 96 bits por pacote e direcao no AAD (um lado nao aceita o proprio pacote
+/// refletido). Nunca compartilha nonces com a cifra de frames.
+#[derive(Clone)]
+pub struct P2pKey {
+    aead: ChaCha20Poly1305,
+    tx_dir: u8,
+    rx_dir: u8,
+}
+
+/// Bytes extras de um pacote selado com [`P2pKey`] (nonce + tag).
+pub const P2P_SEAL_OVERHEAD: usize = 12 + 16;
+
+impl P2pKey {
+    fn aad(dir: u8) -> [u8; 10] {
+        let mut aad = *b"farol-p2p\0";
+        aad[9] = dir;
+        aad
+    }
+
+    /// Sela `plaintext` para o par remoto: `nonce(12) || ciphertext+tag`.
+    pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        use chacha20poly1305::aead::Payload;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| Error::InvalidKey)?;
+        let ct = self
+            .aead
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &Self::aad(self.tx_dir),
+                },
+            )
+            .map_err(|_| Error::InvalidKey)?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Abre um pacote selado pelo par remoto.
+    pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        use chacha20poly1305::aead::Payload;
+        if sealed.len() < P2P_SEAL_OVERHEAD {
+            return Err(Error::InvalidKey);
+        }
+        let (nonce, ct) = sealed.split_at(12);
+        self.aead
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: &Self::aad(self.rx_dir),
+                },
+            )
+            .map_err(|_| Error::InvalidKey)
+    }
 }
 
 impl SessionCipher {
+    fn from_raw_key(raw_key: &[u8; 32], is_controller: bool) -> Self {
+        let (tx_dir, rx_dir) = if is_controller { (1, 2) } else { (2, 1) };
+        let mut hasher = Sha256::new();
+        hasher.update(b"farol-p2p-key-v1");
+        hasher.update(raw_key);
+        let p2p_raw = Zeroizing::new(<[u8; 32]>::from(hasher.finalize()));
+        SessionCipher {
+            cipher: ChaCha20Poly1305::new(Key::from_slice(raw_key)),
+            tx_dir,
+            rx_dir,
+            tx_seq: std::sync::atomic::AtomicU64::new(1),
+            p2p: P2pKey {
+                aead: ChaCha20Poly1305::new(Key::from_slice(&*p2p_raw)),
+                tx_dir,
+                rx_dir,
+            },
+        }
+    }
+
+    /// Chave do caminho direto (hole punching) desta sessao.
+    pub fn p2p_key(&self) -> P2pKey {
+        self.p2p.clone()
+    }
+
     fn make_nonce(dir: u8, seq: u64) -> [u8; 12] {
         let mut nonce = [0u8; 12];
         nonce[0] = dir;
@@ -258,5 +330,40 @@ mod tests {
 
         ct[0] ^= 0xff;
         assert!(host_cipher.decrypt(7, &ct).is_err());
+    }
+
+    #[test]
+    fn chave_p2p_sela_por_direcao_e_nonce_aleatorio() {
+        let session = SessionId::new_v4();
+        let ctrl = EphemeralKeyPair::generate().unwrap();
+        let host = EphemeralKeyPair::generate().unwrap();
+        let (kem_ct, host_shared) = host
+            .encapsulate_ml_kem(&ctrl.ml_kem_public_bytes())
+            .unwrap();
+        let ctrl_shared = ctrl.decapsulate_ml_kem(&kem_ct).unwrap();
+        let c = ctrl
+            .derive_cipher_hybrid(&host.public_bytes(), &ctrl_shared, &session, true)
+            .p2p_key();
+        let h = host
+            .derive_cipher_hybrid(&ctrl.public_bytes(), &host_shared, &session, false)
+            .p2p_key();
+
+        let a = c.seal(b"probe").unwrap();
+        let b = c.seal(b"probe").unwrap();
+        assert_ne!(a, b, "nonce aleatorio: pacotes iguais nao repetem");
+        assert_eq!(h.open(&a).unwrap(), b"probe");
+        // reflexo: o proprio remetente nao aceita o pacote de volta
+        assert!(c.open(&a).is_err());
+        // adulteracao e pacote curto
+        let mut bad = a.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(h.open(&bad).is_err());
+        assert!(h.open(&a[..10]).is_err());
+        // outra sessao nao abre
+        let other = EphemeralKeyPair::generate()
+            .unwrap()
+            .derive_cipher(&host.public_bytes(), &SessionId::new_v4(), false)
+            .p2p_key();
+        assert!(other.open(&a).is_err());
     }
 }

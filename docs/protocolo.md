@@ -51,7 +51,7 @@ primeira chave vista para aquele endereco) ou recebe a chave por configuracao.
 | `connect_offer` | servidor -> host | `session`, `from`, `from_key`, `permissions` | avisar host |
 | `connect_accept` | host -> servidor | `session` | host aceitou |
 | `connect_reject` | host -> servidor | `session`, `reason` | host recusou |
-| `session_ready` | servidor -> ambos | `session`, `peer`, `peer_key`, `role`, `relay?` | sessao pronta |
+| `session_ready` | servidor -> ambos | `session`, `peer`, `peer_key`, `role`, `relay?`, `peer_candidates`, `punch?` | sessao pronta |
 | `relay` | qualquer -> servidor -> par | `session`, `from`, `seq`, `payload` | frame opaco repassado |
 | `ping` | qualquer | `nonce: u64` | manter vivo |
 | `pong` | qualquer | `nonce: u64` | resposta |
@@ -108,8 +108,9 @@ entre tipos de mensagem.
 1. Controlador autenticado envia `connect { target, session, permissions }`.
 2. Servidor localiza o host registrado e envia `connect_offer`.
 3. Host responde `connect_accept` ou `connect_reject`.
-4. Servidor envia `session_ready` para os dois lados, com `role` e `relay`.
-5. Os pares tentam caminho direto (fase 1E). Se falhar, usam `relay`.
+4. Servidor envia `session_ready` para os dois lados, com `role`, `relay`, os
+   candidatos UDP do par e `punch { port, token }` (um token por papel).
+5. Os pares tentam caminho direto (secao 5c). Se falhar no prazo, usam `relay`.
 6. Dentro do relay, `payload` e opaco e criptografado ponta a ponta (fase 1G).
 7. Qualquer lado encerra com `bye`.
 
@@ -155,6 +156,33 @@ entre tipos de mensagem.
   servidor entrega o datagrama ao proprio endpoint QUIC. Tudo acima (registro,
   TOFU, handshake hibrido, cifra E2E, Fase 4) e identico nos dois transportes.
 
+## 5c. Caminho direto P2P (hole punching, Fase 7, implementado e testado em loopback)
+
+1. Antes do `connect`/`connect_accept`, cada lado abre um socket UDP e anuncia
+   `IP-da-interface-que-sai-para-o-servidor:porta` em `candidates`.
+2. Ponto de encontro: UDP na porta `punch.port` do servidor (padrao: porta do
+   QUIC + 1). Do mesmo socket, cada lado envia `FPH1 || session(16) || token(16)`.
+   O servidor so responde a token valido (sem amplificacao para desconhecidos):
+   `FPR1 || session || token || "<endereco-observado>\n<endereco-do-par>"`.
+   Quando o segundo lado chega, o servidor avisa os dois. Entradas expiram em 120 s.
+3. Sondas (a cada 100 ms, para candidatos locais + enderecos observados):
+   `seal(P || desafio(16))`. `seal` usa a chave P2P da sessao (derivada da chave
+   E2E com dominio `farol-p2p-key-v1`), ChaCha20-Poly1305 com nonce aleatorio de
+   96 bits e a direcao no AAD (sem reuso de nonce, sem reflexo).
+4. Resposta: `seal(A || desafio || sha256(cert))`. O host anuncia o SHA-256 do
+   seu certificado QUIC efemero; ao receber a sonda do controlador, o host
+   responde e vira servidor QUIC no mesmo socket.
+5. O controlador abre QUIC (ALPN `farol-p2p/1`) para o endereco que respondeu,
+   aceitando **so** o certificado com aquele hash, e envia no primeiro stream
+   `seal(B || exportador-TLS(32))` (rotulo `farol-p2p-bind-v1`, contexto = sessao).
+   O host confere o exportador da propria conexao e responde `seal("ok")`.
+   Um intermediario nao consegue repassar (exportadores diferem).
+6. No QUIC direto trafegam os mesmos envelopes `relay` (cifrados E2E). O host
+   so aceita `relay` da propria sessao por ele. O controlador recebe pelos dois
+   caminhos e envia pelo direto; se o direto cair, volta ao relay.
+7. Sem resposta em `--p2p-timeout-ms` (padrao 2000), ou com `--no-p2p`, ou com a
+   sinalizacao via WSS (UDP bloqueado), a sessao segue pelo relay.
+
 ## 6. Keepalive e expiracao
 
 - Registro sem atividade expira (padrao sugerido: 45s).
@@ -166,6 +194,7 @@ entre tipos de mensagem.
 | Porta | Protocolo | Uso |
 |---|---|---|
 | 47800/UDP | QUIC | sinalizacao e relay |
+| 47801/UDP | encontro P2P | hole punching (`--punch-bind`, `--no-punch`) |
 | 443/TCP | WSS | fallback para redes restritas (fase 5) |
 
 ## 8. Compatibilidade
@@ -177,7 +206,7 @@ entre tipos de mensagem.
 ## 9. Pendencias
 
 - Formato binario de midia.
-- Candidatos de endereco e hole punching detalhado.
+- Hole punching: entregue (secao 5c); falta validar NAT real e IPv6.
 - Formato do `payload` criptografado do relay (nonce, contador, AEAD).
 - Troca de chaves hibrida X25519 + ML-KEM-768: entregue no protocolo
   (`PROTOCOL_VERSION=2`, crate puro Rust `ml-kem`); teste

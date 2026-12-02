@@ -17,6 +17,7 @@ anyhow.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 farol-core.workspace = true
 farol-wss.workspace = true
+farol-net.workspace = true
 farol-update.workspace = true
 getrandom.workspace = true
 farol-vault.workspace = true
