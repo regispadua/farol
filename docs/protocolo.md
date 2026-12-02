@@ -137,5 +137,8 @@ entre tipos de mensagem.
 - Formato binario de midia.
 - Candidatos de endereco e hole punching detalhado.
 - Formato do `payload` criptografado do relay (nonce, contador, AEAD).
-- Troca de chaves hibrida X25519 + ML-KEM-768.
-- Quadro de avisos e atualizacao assinada.
+- Troca de chaves hibrida X25519 + ML-KEM-768: entregue no protocolo
+  (`PROTOCOL_VERSION=2`, crate puro Rust `ml-kem`); teste
+  `handshake_hibrido_x25519_ml_kem_768`.
+- Quadro de avisos e atualizacao assinada: entregue no protocolo
+  (`Ed25519` + anti-rollback SemVer); smoke E2E a fechar.

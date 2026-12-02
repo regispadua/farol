@@ -39,6 +39,10 @@ atualizacao nem decifra sessoes passadas.
 
 Sem os passos 2 e 3, um servidor comprometido vira execucao remota de codigo.
 
+Sessao E2E entregue com chaves efemeras X25519 + ML-KEM-768 (crate puro Rust
+`ml-kem`) e assinatura Ed25519 nos payloads; frame maximo de controle de 64 KiB
+com fragmentacao (`VideoChunk`/`FileChunk`) validado por teste.
+
 ## Divulgacao responsavel
 
 Ver [SECURITY.md](../SECURITY.md). Prazo de resposta: 72 horas para confirmar,

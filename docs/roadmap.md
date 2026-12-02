@@ -14,7 +14,7 @@
 - [x] Servidor de sinalizacao QUIC com registro de IDs
 - [x] Handshake com desafio assinado e nonces
 - [~] Hole punching e relay quando o caminho direto falha (relay ok, hole punching pendente)
-- [ ] Troca de chaves hibrida X25519 + ML-KEM-768
+- [x] Troca de chaves hibrida X25519 + ML-KEM-768 (implementada + teste unitario)
 - [x] Teste de integracao: dois processos, uma sessao de controle
 
 ## Fase 2 - Tela e entrada
@@ -27,7 +27,7 @@
 
 ## Fase 3 - Colaboracao
 
-- [ ] Transferencia de arquivos com retomada e hash
+- [ ] Transferencia de arquivos com retomada e hash (implementada; SHA-256 + chunks prontos, smoke E2E a fechar)
 - [ ] Clipboard bidirecional
 - [ ] Chat da sessao
 - [ ] Sessao de audio
@@ -41,8 +41,8 @@
 
 ## Fase 5 - Operacao
 
-- [ ] Quadro de avisos assinado
-- [ ] Atualizacao remota com manifesto assinado e rollback
+- [ ] Quadro de avisos assinado (implementado; Ed25519, smoke E2E a fechar)
+- [ ] Atualizacao remota com manifesto assinado e rollback (implementado; anti-rollback SemVer verificado, smoke E2E a fechar)
 - [ ] Instaladores MSI e pacotes deb/rpm
 - [ ] Fallback WSS na 443
 
