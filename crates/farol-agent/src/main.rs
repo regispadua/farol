@@ -331,6 +331,62 @@ async fn handle_server_stream(
                 };
                 cipher.decrypt(seq, &payload)?
             };
+            if let Ok(smsg) = farol_core::session_proto::SessionMessage::decode(&pt) {
+                match smsg {
+                    farol_core::session_proto::SessionMessage::QualityConfig { codec, .. } => {
+                        use crate::media::ScreenCapturer;
+                        #[cfg(target_os = "windows")]
+                        let mut capturer = crate::windows_media::WindowsMedia::new();
+                        #[cfg(target_os = "linux")]
+                        let mut capturer = crate::linux_media::LinuxMedia::new();
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
+
+                        let frame = capturer.capture_frame(0, codec);
+                        if let Ok(encoded) = frame.encode() {
+                            let reply_ct = {
+                                let guard = sessions.read().await;
+                                let Some(cipher) = guard.get(&session) else {
+                                    return Ok(());
+                                };
+                                cipher.encrypt(seq + 1, &encoded)?
+                            };
+                            let resp = Envelope::new(Message::Relay {
+                                session,
+                                from: device,
+                                seq: seq + 1,
+                                payload: reply_ct,
+                            });
+                            if let Ok((mut s, mut r)) = conn.open_bi().await {
+                                let _ = write_envelope(&mut s, &resp).await;
+                                let _ = s.finish();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    r.read_to_end(256),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    farol_core::session_proto::SessionMessage::InputEvent { event } => {
+                        use crate::media::InputInjector;
+                        #[cfg(target_os = "windows")]
+                        let mut injector = crate::windows_media::WindowsMedia::new();
+                        #[cfg(target_os = "linux")]
+                        let mut injector = crate::linux_media::LinuxMedia::new();
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        let mut injector = crate::media::HeadlessMedia::new(1280, 720);
+
+                        injector.inject(&event);
+                        tracing::info!(?event, "evento de entrada injetado");
+                    }
+                    other => {
+                        tracing::debug!(?other, "mensagem de sessao recebida");
+                    }
+                }
+                send.finish().ok();
+                return Ok(());
+            }
             let text = String::from_utf8_lossy(&pt);
             println!("relay recebido: session={session} from={from} seq={seq} payload={text}");
             if !text.starts_with("echo:") {
