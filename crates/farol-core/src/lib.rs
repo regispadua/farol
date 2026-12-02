@@ -8,6 +8,7 @@
 //! Este crate nao faz I/O de rede e nao depende de `tokio`: ele precisa ser
 //! reutilizavel pelo servidor, pelo agente e pelo cliente.
 
+pub mod codec;
 pub mod crypto;
 pub mod error;
 pub mod framing;
