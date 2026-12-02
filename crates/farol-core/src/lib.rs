@@ -12,7 +12,9 @@ pub mod crypto;
 pub mod error;
 pub mod framing;
 pub mod ids;
+pub mod ops;
 pub mod protocol;
+pub mod session_proto;
 
 /// Versao do protocolo de fio. Muda quando a compatibilidade quebra.
 pub const PROTOCOL_VERSION: u16 = 1;
