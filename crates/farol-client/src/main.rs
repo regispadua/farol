@@ -25,6 +25,10 @@ struct Args {
     #[arg(long)]
     send: Option<String>,
 
+    /// Solicita um quadro de tela ao agente apos conectar (demo fase 2).
+    #[arg(long)]
+    test_screen: bool,
+
     /// Endereco do servidor de sinalizacao.
     #[arg(long, default_value = "127.0.0.1:47800", env = "FAROL_SERVER")]
     server: SocketAddr,
@@ -264,6 +268,61 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                 println!("caminho: direto ({addr})");
             } else {
                 println!("caminho: relay");
+            }
+
+            if args.test_screen {
+                let q = farol_core::session_proto::SessionMessage::QualityConfig {
+                    max_fps: 30,
+                    bitrate_kbps: 2000,
+                    codec: farol_core::session_proto::VideoCodec::RawBgra,
+                };
+                let ct = cipher.encrypt(1, &q.encode()?)?;
+                let relay = Envelope::new(Message::Relay {
+                    session: s,
+                    from: device,
+                    seq: 1,
+                    payload: ct,
+                });
+                let (mut rs, mut rr) = connection.open_bi().await?;
+                write_envelope(&mut rs, &relay).await?;
+                rs.finish()?;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), rr.read_to_end(256))
+                        .await;
+
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        bail!("timeout aguardando quadro de tela");
+                    }
+                    match tokio::time::timeout(remaining, connection.accept_bi()).await {
+                        Ok(Ok((mut s2, mut r2))) => {
+                            let env = read_envelope(&mut r2).await?;
+                            if let Message::Relay { seq, payload, .. } = env.message {
+                                let pt = cipher.decrypt(seq, &payload)?;
+                                if let Ok(farol_core::session_proto::SessionMessage::VideoFrame {
+                                    width,
+                                    height,
+                                    codec,
+                                    data,
+                                    ..
+                                }) = farol_core::session_proto::SessionMessage::decode(&pt)
+                                {
+                                    println!(
+                                        "quadro recebido: {width}x{height} codec={codec:?} bytes={}",
+                                        data.len()
+                                    );
+                                    s2.finish().ok();
+                                    break;
+                                }
+                            }
+                            s2.finish().ok();
+                        }
+                        Ok(Err(err)) => bail!("conexao encerrada: {err}"),
+                        Err(_) => bail!("timeout aguardando quadro de tela"),
+                    }
+                }
             }
 
             if let Some(text) = &args.send {
