@@ -21,6 +21,10 @@ struct Args {
     #[arg(short, long)]
     connect: Option<String>,
 
+    /// Mensagem de controle para enviar apos conectar (demo fase 1F).
+    #[arg(long)]
+    send: Option<String>,
+
     /// Endereco do servidor de sinalizacao.
     #[arg(long, default_value = "127.0.0.1:47800", env = "FAROL_SERVER")]
     server: SocketAddr,
@@ -197,7 +201,7 @@ async fn authenticate(
 }
 
 async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
-    let (connection, _device, _server_key) = authenticate(args).await?;
+    let (connection, device, _server_key) = authenticate(args).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
     let msg = Envelope::new(Message::Connect {
@@ -222,6 +226,44 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
             println!("peer: {peer}");
             println!("peer_key: {}", peer_key.fingerprint());
             println!("papel: {role:?}");
+
+            if let Some(text) = &args.send {
+                let relay = Envelope::new(Message::Relay {
+                    session: s,
+                    from: device,
+                    seq: 1,
+                    payload: text.as_bytes().to_vec(),
+                });
+                let (mut rs, mut rr) = connection.open_bi().await?;
+                write_envelope(&mut rs, &relay).await?;
+                rs.finish()?;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), rr.read_to_end(256))
+                        .await;
+
+                // aguarda eco do agente
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        bail!("timeout aguardando eco do relay");
+                    }
+                    match tokio::time::timeout(remaining, connection.accept_bi()).await {
+                        Ok(Ok((mut s2, mut r2))) => {
+                            let env = read_envelope(&mut r2).await?;
+                            if let Message::Relay { payload, from, .. } = env.message {
+                                let text = String::from_utf8_lossy(&payload);
+                                println!("relay recebido: from={from} payload={text}");
+                                s2.finish().ok();
+                                break;
+                            }
+                            s2.finish().ok();
+                        }
+                        Ok(Err(err)) => bail!("conexao encerrada: {err}"),
+                        Err(_) => bail!("timeout aguardando eco do relay"),
+                    }
+                }
+            }
             Ok(())
         }
         Message::ConnectReject { session: s, reason } if s == session => {

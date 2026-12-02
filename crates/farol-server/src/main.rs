@@ -186,6 +186,14 @@ async fn handle_bi(
         } => {
             handle_connect(state, connection, send, target, session, permissions).await?;
         }
+        Message::Relay {
+            session,
+            from,
+            seq,
+            payload,
+        } => {
+            handle_relay(state, connection, session, from, seq, payload).await?;
+        }
         _ => {
             let response = Envelope::new(Message::Error {
                 code: ErrorCode::UNAUTHORIZED,
@@ -452,6 +460,54 @@ async fn handle_connect(
         }
     }
 
+    Ok(())
+}
+
+async fn handle_relay(
+    state: Arc<ServerState>,
+    connection: quinn::Connection,
+    session: SessionId,
+    from: DeviceId,
+    seq: u64,
+    payload: Vec<u8>,
+) -> Result<()> {
+    let stable_id = connection.stable_id();
+    let Some(sender) = state.registry.device_by_connection(stable_id).await else {
+        anyhow::bail!("remetente nao autenticado");
+    };
+    if sender != from {
+        anyhow::bail!("campo from nao corresponde ao remetente autenticado");
+    }
+
+    let sessions = state.sessions.read().await;
+    let Some(sess) = sessions.get(&session).cloned() else {
+        anyhow::bail!("sessao desconhecida");
+    };
+    drop(sessions);
+
+    let dest = if sender == sess.controller {
+        sess.host
+    } else if sender == sess.host {
+        sess.controller
+    } else {
+        anyhow::bail!("remetente nao participa da sessao");
+    };
+
+    let Some(dest_reg) = state.registry.get(&dest).await else {
+        anyhow::bail!("destino da sessao offline");
+    };
+
+    let (mut send, mut recv) = dest_reg.connection.open_bi().await?;
+    let env = Envelope::new(Message::Relay {
+        session,
+        from,
+        seq,
+        payload,
+    });
+    write_envelope(&mut send, &env).await?;
+    send.finish()?;
+    // drain response to avoid reset; peer may ignore
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1024)).await;
     Ok(())
 }
 

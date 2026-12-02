@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
     if args.register {
         let connection = do_register(&args, &data_dir, &identity).await?;
         println!("aguardando ofertas de conexao (Ctrl+C para sair)");
-        listen_loop(connection, args.accept_all).await?;
+        listen_loop(connection, device, args.accept_all).await?;
         return Ok(());
     }
 
@@ -176,7 +176,11 @@ async fn do_register(
     }
 }
 
-async fn listen_loop(connection: quinn::Connection, accept_all: bool) -> Result<()> {
+async fn listen_loop(
+    connection: quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    accept_all: bool,
+) -> Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -190,8 +194,9 @@ async fn listen_loop(connection: quinn::Connection, accept_all: bool) -> Result<
                     Err(quinn::ConnectionError::ConnectionClosed(_)) => return Ok(()),
                     Err(err) => return Err(err.into()),
                 };
+                let conn = connection.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_stream(&mut send, &mut recv, accept_all).await {
+                    if let Err(err) = handle_server_stream(&conn, device, &mut send, &mut recv, accept_all).await {
                         tracing::debug!(%err, "stream do servidor encerrado");
                     }
                 });
@@ -201,6 +206,8 @@ async fn listen_loop(connection: quinn::Connection, accept_all: bool) -> Result<
 }
 
 async fn handle_server_stream(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     accept_all: bool,
@@ -230,7 +237,6 @@ async fn handle_server_stream(
                 })
             };
             write_envelope(send, &response).await?;
-            // Se aceitou, servidor envia SessionReady no mesmo stream
             if accept_all {
                 let ready = read_envelope(recv).await?;
                 ready.validate()?;
@@ -242,6 +248,30 @@ async fn handle_server_stream(
                 } = ready.message
                 {
                     println!("sessao pronta: {session} peer={peer} papel={role:?}");
+                }
+            }
+        }
+        Message::Relay {
+            session,
+            from,
+            seq,
+            payload,
+        } => {
+            let text = String::from_utf8_lossy(&payload);
+            println!("relay recebido: session={session} from={from} seq={seq} payload={text}");
+            if !text.starts_with("echo:") {
+                let echo = Envelope::new(Message::Relay {
+                    session,
+                    from: device,
+                    seq: seq + 1,
+                    payload: format!("echo:{text}").into_bytes(),
+                });
+                if let Ok((mut s, mut r)) = conn.open_bi().await {
+                    let _ = write_envelope(&mut s, &echo).await;
+                    let _ = s.finish();
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), r.read_to_end(256))
+                            .await;
                 }
             }
         }
