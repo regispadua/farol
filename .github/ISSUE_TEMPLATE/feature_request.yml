@@ -1,0 +1,29 @@
+name: Pedido de recurso
+description: Sugerir um recurso ou melhoria
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Qual problema isso resolve
+      description: Descreva a necessidade, nao so a solucao.
+    validations:
+      required: true
+  - type: textarea
+    id: proposta
+    attributes:
+      label: Proposta
+      description: Como voce imagina que deveria funcionar.
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: Alternativas consideradas
+      description: Como outros programas resolvem, e por que nao basta.
+  - type: checkboxes
+    id: escopo
+    attributes:
+      label: Escopo
+      options:
+        - label: Isso exige mudanca no protocolo
+        - label: Isso afeta a seguranca
+        - label: Eu posso ajudar a implementar

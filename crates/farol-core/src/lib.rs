@@ -1,0 +1,26 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+//! Nucleo compartilhado do Farol.
+//!
+//! Contem o protocolo versionado, os identificadores de dispositivo e de
+//! sessao, e a identidade criptografica usada por todos os componentes.
+//!
+//! Este crate nao faz I/O de rede e nao depende de `tokio`: ele precisa ser
+//! reutilizavel pelo servidor, pelo agente e pelo cliente.
+
+pub mod crypto;
+pub mod error;
+pub mod ids;
+pub mod protocol;
+
+/// Versao do protocolo de fio. Muda quando a compatibilidade quebra.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Versao desta compilacao, vinda do `Cargo.toml`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Nome usado no ALPN do QUIC.
+pub const ALPN: &[u8] = b"farol/1";
+
+/// Porta UDP padrao do servidor de sinalizacao e do relay.
+pub const DEFAULT_PORT: u16 = 47800;

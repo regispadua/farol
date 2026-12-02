@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  binarios:
+    name: binarios (${{ matrix.suffix }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Compilar
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Empacotar
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
+          mkdir -p dist
+          for bin in farol-server farol-agent farol-client; do
+            cp "target/${{ matrix.target }}/release/${bin}${ext}" "dist/${bin}${ext}"
+          done
+          cp LICENSE README.md dist/
+          cd dist
+          if [[ -n "$ext" ]]; then
+            powershell -Command "Compress-Archive -Path * -DestinationPath ../farol-${{ matrix.suffix }}.zip"
+          else
+            tar czf "../farol-${{ matrix.suffix }}.tar.gz" .
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farol-${{ matrix.suffix }}
+          path: |
+            farol-${{ matrix.suffix }}.zip
+            farol-${{ matrix.suffix }}.tar.gz
+
+  publicar:
+    name: publicar release
+    needs: binarios
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/**/*

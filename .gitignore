@@ -1,0 +1,25 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# IDE e sistema
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Segredos e configuracoes locais
+.env
+.env.*
+*.key
+*.pem
+config.local.toml
+
+# Artefatos de build e instaladores
+dist/
+installer/out/
+*.msi
+*.deb
+*.rpm
+*.AppImage
