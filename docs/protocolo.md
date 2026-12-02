@@ -1,6 +1,6 @@
 # Protocolo Farol (rascunho)
 
-Versao: 1 (rascunho da fase 0)
+Versao: 1 (rascunho da fase 1)
 Transporte: QUIC, ALPN `farol/1`, porta padrao UDP 47800
 Codificacao de controle: JSON UTF-8, um envelope por frame
 
@@ -22,6 +22,9 @@ O ID e derivado da chave. Trocar a chave troca o ID, entao um servidor
 comprometido nao consegue substituir um par sem que a outra ponta perceba no
 handshake.
 
+O servidor tambem tem identidade Ed25519 propria. O cliente faz TOFU (confia na
+primeira chave vista para aquele endereco) ou recebe a chave por configuracao.
+
 ## 2. Envelope
 
 ```json
@@ -38,13 +41,18 @@ handshake.
 
 ## 3. Mensagens
 
-| `t` | Direcao | Campos | Uso |
+| `t` | Direcao | Campos principais | Uso |
 |---|---|---|---|
-| `hello` | cliente/agente → servidor | `device`, `public_key`, `nonce[32]` | abrir registro |
-| `hello_ack` | servidor → par | `nonce[32]`, `echo[32]`, `signature` | provar posse da chave |
-| `connect` | controlador → servidor | `target`, `session`, `permissions` | pedir para alcancar o host |
-| `connect_accepted` | host → controlador | `session`, `peer`, `relay?` | caminho disponivel |
-| `connect_rejected` | host/servidor → controlador | `session`, `reason` | `busy`, `denied`, `unknown_device`, `unauthorized`, `version` |
+| `hello` | cliente/agente -> servidor | `device`, `public_key`, `nonce[32]` | abrir registro |
+| `hello_ack` | servidor -> par | `server_key`, `nonce[32]`, `echo[32]`, `signature` | desafio assinado pelo servidor |
+| `authenticate` | cliente/agente -> servidor | `device`, `signature` | provar posse da chave privada |
+| `auth_ok` | servidor -> par | `expires_in_secs` | registro aceito |
+| `connect` | controlador -> servidor | `target`, `session`, `permissions` | pedir sessao |
+| `connect_offer` | servidor -> host | `session`, `from`, `from_key`, `permissions` | avisar host |
+| `connect_accept` | host -> servidor | `session` | host aceitou |
+| `connect_reject` | host -> servidor | `session`, `reason` | host recusou |
+| `session_ready` | servidor -> ambos | `session`, `peer`, `peer_key`, `role`, `relay?` | sessao pronta |
+| `relay` | qualquer -> servidor -> par | `session`, `from`, `seq`, `payload` | frame opaco repassado |
 | `ping` | qualquer | `nonce: u64` | manter vivo |
 | `pong` | qualquer | `nonce: u64` | resposta |
 | `bye` | qualquer | `session`, `reason` | encerrar |
@@ -52,41 +60,82 @@ handshake.
 
 ### Permissoes
 
-`permissions` e um objeto de booleanos: `view`, `input`, `clipboard`, `files`,
-`chat`. O host concede um subconjunto; o controlador so usa o que recebeu.
+`permissions`: `view`, `input`, `clipboard`, `files`, `chat`. O host concede um
+subconjunto; o controlador so usa o que recebeu.
 
-## 4. Handshake de sessao
+### Codigos de erro
 
-1. `hello` do controlador e do host ao servidor, cada um com nonce proprio.
-2. Servidor responde `hello_ack` assinando `protocol || nonce_cliente || nonce_servidor`.
-3. Controlador pede `connect`; o servidor repassa ao host.
-4. Host aceita ou recusa (`connect_accepted` / `connect_rejected`).
-5. Os dois abrem QUIC direto (ou pelo relay) com TLS 1.3. Dentro do tunnel, cada
-   lado assina `nonce_a || nonce_b || session` com a chave Ed25519, provando que
-   e o dono do ID.
-6. Chaves efemeras X25519 (+ ML-KEM-768 a partir da fase 1) geram o segredo da
-   sessao; o trafego usa ChaCha20-Poly1305.
+| Codigo | Nome | Significado |
+|---:|---|---|
+| 1 | `VERSION` | versao incompativel |
+| 2 | `BAD_SIGNATURE` | assinatura/prova invalida |
+| 3 | `UNAUTHORIZED` | nao autenticado ou sem permissao |
+| 4 | `NOT_FOUND` | dispositivo/sessao desconhecida |
+| 5 | `BUSY` | alvo ocupado |
+| 6 | `LIMIT` | taxa/tamanho/recurso excedido |
+| 7 | `INTERNAL` | falha interna |
+| 8 | `MALFORMED` | mensagem invalida |
 
-Nenhuma chave de longa duracao cifra trafego: ela so autentica. Assim uma
-captura futura da chave nao decifra sessoes antigas.
+## 4. Handshake de registro
 
-## 5. Portas
+1. Cliente envia `hello` com `device`, `public_key`, `nonce_c`.
+2. Servidor valida que `device == SHA256(public_key)[0..16]`.
+3. Servidor responde `hello_ack` com `server_key`, `nonce_s`, `echo=nonce_c`,
+   `signature = Ed25519(server_key, hello_ack_signing_payload)`.
+4. Cliente verifica a assinatura do servidor e a chave do servidor (TOFU/pin).
+5. Cliente envia `authenticate` com `signature = Ed25519(client_key, auth_signing_payload)`.
+6. Servidor verifica e responde `auth_ok { expires_in_secs }`.
+
+### Payloads assinados
+
+`hello_ack_signing_payload`:
+
+```text
+"farol-hello-v1\0" || protocol_u16_be || nonce_c || nonce_s || device_id(16) || client_public_key(32)
+```
+
+`auth_signing_payload`:
+
+```text
+"farol-auth-v1\0" || protocol_u16_be || nonce_s || nonce_c || device_id(16) || server_public_key(32)
+```
+
+O dominio separado (`farol-hello-v1`, `farol-auth-v1`) evita reuso de assinatura
+entre tipos de mensagem.
+
+## 5. Sessao de controle
+
+1. Controlador autenticado envia `connect { target, session, permissions }`.
+2. Servidor localiza o host registrado e envia `connect_offer`.
+3. Host responde `connect_accept` ou `connect_reject`.
+4. Servidor envia `session_ready` para os dois lados, com `role` e `relay`.
+5. Os pares tentam caminho direto (fase 1E). Se falhar, usam `relay`.
+6. Dentro do relay, `payload` e opaco e criptografado ponta a ponta (fase 1G).
+7. Qualquer lado encerra com `bye`.
+
+## 6. Keepalive e expiracao
+
+- Registro sem atividade expira (padrao sugerido: 45s).
+- `ping/pong` mantem a conexao QUIC e o registro vivos.
+- Sessao sem atividade ou com par desconectado expira por timeout do servidor.
+
+## 7. Portas
 
 | Porta | Protocolo | Uso |
 |---|---|---|
 | 47800/UDP | QUIC | sinalizacao e relay |
 | 443/TCP | WSS | fallback para redes restritas (fase 5) |
 
-## 6. Compatibilidade
+## 8. Compatibilidade
 
-- O receptor recusa versao diferente; a mensagem `error` 1 informa a versao
-  suportada para permitir atualizacao.
-- Campos novos entram como opcionais; remocao de campo exige versao nova.
-- `serde` ignora campos desconhecidos por padrao, o que permite evolucao menor.
+- Receptor recusa versao diferente.
+- Campos novos opcionais sao permitidos em versoes compativeis.
+- Remocao/renomeacao de campo ou mudanca de semantica exige nova versao.
 
-## 7. Pendencias
+## 9. Pendencias
 
-- Definir formato binario de midia (cabecalho de frame, tipo de codec, timestamp).
-- Definir o protocolo de arquivos: blocos, hash por bloco, retomada.
-- Definir quadro de avisos: assinatura do autor, expiracao, destinatarios.
-- Definir o canal de atualizacao: manifesto assinado, janela de rollback.
+- Formato binario de midia.
+- Candidatos de endereco e hole punching detalhado.
+- Formato do `payload` criptografado do relay (nonce, contador, AEAD).
+- Troca de chaves hibrida X25519 + ML-KEM-768.
+- Quadro de avisos e atualizacao assinada.

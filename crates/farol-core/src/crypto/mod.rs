@@ -20,6 +20,68 @@ use crate::ids::DeviceId;
 /// Assinatura Ed25519, reexportada para uso pelos componentes.
 pub use ed25519_dalek::Signature;
 
+/// Assinatura Ed25519 serializada como hexadecimal em JSON.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SignatureBytes(pub [u8; SIGNATURE_LEN]);
+
+impl SignatureBytes {
+    /// Cria a partir de bytes crus.
+    pub const fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Bytes crus.
+    pub const fn as_bytes(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.0
+    }
+
+    /// Converte para a assinatura da `ed25519-dalek`.
+    pub fn to_signature(&self) -> Signature {
+        Signature::from_bytes(&self.0)
+    }
+}
+
+impl From<Signature> for SignatureBytes {
+    fn from(value: Signature) -> Self {
+        Self(value.to_bytes())
+    }
+}
+
+impl TryFrom<&[u8]> for SignatureBytes {
+    type Error = Error;
+
+    fn try_from(value: &[u8]) -> Result<Self> {
+        let bytes: [u8; SIGNATURE_LEN] = value.try_into().map_err(|_| Error::BadSignature)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Serialize for SignatureBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&HEXLOWER.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = HEXLOWER
+            .decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)?;
+        let array: [u8; SIGNATURE_LEN] = bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("tamanho de assinatura invalido"))?;
+        Ok(Self(array))
+    }
+}
+
+impl fmt::Debug for SignatureBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = HEXLOWER.encode(&self.0);
+        write!(f, "SignatureBytes({}..)", &hex[..16])
+    }
+}
+
 /// Tamanho de uma chave publica ou privada em bytes.
 pub const KEY_LEN: usize = 32;
 /// Tamanho de uma assinatura em bytes.
@@ -68,6 +130,11 @@ impl Identity {
     /// Assina uma mensagem.
     pub fn sign(&self, message: &[u8]) -> Signature {
         self.signing.sign(message)
+    }
+
+    /// Assina e devolve no formato serializavel do protocolo.
+    pub fn sign_bytes(&self, message: &[u8]) -> SignatureBytes {
+        self.sign(message).into()
     }
 }
 
