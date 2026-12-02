@@ -383,8 +383,9 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
 
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
                 let mut got_frame = false;
+                let mut update_seen = false;
                 loop {
-                    if got_frame {
+                    if got_frame && (update_seen || !args.notice_key.is_some()) {
                         break;
                     }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -463,17 +464,20 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                         }
                                         farol_core::session_proto::SessionMessage::UpdateAvailable {
                                             manifest,
-                                        } => match farol_core::ops::verify_update_package(
-                                            &manifest,
-                                            &[],
-                                            env!("CARGO_PKG_VERSION"),
-                                            &notice_publisher,
-                                        ) {
-                                            Ok(newer) => println!(
-                                                "update assinado verificado; anti-rollback ok; nova={newer}; NAO aplicado automaticamente"
-                                            ),
-                                            Err(err) => println!("update rejeitado: {err}"),
-                                        },
+                                        } => {
+                                            update_seen = true;
+                                            match farol_core::ops::verify_update_package(
+                                                &manifest,
+                                                &[],
+                                                env!("CARGO_PKG_VERSION"),
+                                                &notice_publisher,
+                                            ) {
+                                                Ok(newer) => println!(
+                                                    "update assinado verificado; anti-rollback ok; nova={newer}; NAO aplicado automaticamente"
+                                                ),
+                                                Err(err) => println!("update rejeitado: {err}"),
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
