@@ -27,7 +27,7 @@
 
 ## Fase 3 - Colaboracao
 
-- [ ] Transferencia de arquivos com retomada e hash (implementada; SHA-256 + chunks prontos, smoke E2E a fechar)
+- [x] Transferencia de arquivos com retomada e hash (implementada; SHA-256 + chunks + smoke E2E ok)
 - [ ] Clipboard bidirecional
 - [ ] Chat da sessao
 - [ ] Sessao de audio
@@ -41,8 +41,8 @@
 
 ## Fase 5 - Operacao
 
-- [ ] Quadro de avisos assinado (implementado; Ed25519, smoke E2E a fechar)
-- [ ] Atualizacao remota com manifesto assinado e rollback (implementado; anti-rollback SemVer verificado, smoke E2E a fechar)
+- [ ] Quadro de avisos assinado (implementado; Ed25519, smoke E2E pendente)
+- [ ] Atualizacao remota com manifesto assinado e rollback (implementado; anti-rollback SemVer verificado, smoke E2E pendente)
 - [ ] Instaladores MSI e pacotes deb/rpm
 - [ ] Fallback WSS na 443
 

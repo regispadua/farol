@@ -29,6 +29,22 @@ struct Args {
     #[arg(long)]
     test_screen: bool,
 
+    /// Envia mensagem de chat ponta a ponta.
+    #[arg(long)]
+    chat: Option<String>,
+
+    /// Envia texto de clipboard ponta a ponta.
+    #[arg(long)]
+    clipboard: Option<String>,
+
+    /// Chave publica Ed25519 hex dedicada para NoticeBoard/UpdateAvailable.
+    #[arg(long)]
+    notice_key: Option<String>,
+
+    /// Envia arquivo em chunks `<MAX_CONTROL_FRAME` com SHA-256.
+    #[arg(long)]
+    send_file: Option<PathBuf>,
+
     /// Endereco do servidor de sinalizacao.
     #[arg(long, default_value = "127.0.0.1:47800", env = "FAROL_SERVER")]
     server: SocketAddr,
@@ -204,6 +220,73 @@ async fn authenticate(
     }
 }
 
+async fn wait_file_ack(
+    connection: &quinn::Connection,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    session: farol_core::ids::SessionId,
+    transfer_id: u64,
+    expected_offset: u64,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("timeout aguardando FileAck offset={expected_offset}");
+        }
+        match tokio::time::timeout(remaining, connection.accept_bi()).await {
+            Ok(Ok((mut s, mut r))) => {
+                let env = read_envelope(&mut r).await?;
+                s.finish().ok();
+                if let Message::Relay {
+                    session: relay_session,
+                    seq,
+                    payload,
+                    ..
+                } = env.message
+                    && relay_session == session
+                    && env.protocol == farol_core::PROTOCOL_VERSION
+                    && let pt = cipher.decrypt(seq, &payload)?
+                    && let Ok(farol_core::session_proto::SessionMessage::FileAck {
+                        transfer_id: ack_id,
+                        offset,
+                    }) = farol_core::session_proto::SessionMessage::decode(&pt)
+                    && ack_id == transfer_id
+                    && offset == expected_offset
+                {
+                    return Ok(());
+                }
+            }
+            Ok(Err(err)) => bail!("conexao encerrada aguardando FileAck: {err}"),
+            Err(_) => bail!("timeout aguardando FileAck offset={expected_offset}"),
+        }
+    }
+}
+
+async fn send_session_message(
+    connection: &quinn::Connection,
+    device: DeviceId,
+    session: farol_core::ids::SessionId,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    seq: u64,
+    msg: &farol_core::session_proto::SessionMessage,
+) -> Result<()> {
+    let _ = seq;
+    let encoded = msg.encode()?;
+    let (relay_seq, payload) = cipher.encrypt_next(&encoded)?;
+    let relay = Envelope::new(Message::Relay {
+        session,
+        from: device,
+        seq: relay_seq,
+        payload,
+    });
+    relay.encode()?; // `Envelope::encode(...).len() < MAX_CONTROL_FRAME`
+    let (mut rs, mut rr) = connection.open_bi().await?;
+    write_envelope(&mut rs, &relay).await?;
+    rs.finish()?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rr.read_to_end(256)).await;
+    Ok(())
+}
+
 async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
     let (connection, device, _server_key) = authenticate(args).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
@@ -218,8 +301,9 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
     let msg = Envelope::new(Message::Connect {
         target,
         session,
-        permissions: farol_core::protocol::Permissions::VIEW_ONLY,
+        permissions: farol_core::protocol::Permissions::FULL,
         ephemeral_key: eph.public_bytes(),
+        ml_kem_public_key: eph.ml_kem_public_bytes(),
         candidates,
     });
     write_envelope(&mut send, &msg).await?;
@@ -234,10 +318,16 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
             peer_key,
             role,
             peer_ephemeral_key,
+            peer_ml_kem_ciphertext,
             peer_candidates,
             ..
         } if s == session => {
-            let cipher = eph.derive_cipher(&peer_ephemeral_key, &s, true);
+            let ml_kem_shared = eph.decapsulate_ml_kem(&peer_ml_kem_ciphertext)?;
+            let notice_publisher = match &args.notice_key {
+                Some(hex) => farol_core::crypto::PublicKey::from_hex(hex)?,
+                None => peer_key,
+            };
+            let cipher = eph.derive_cipher_hybrid(&peer_ephemeral_key, &ml_kem_shared, &s, true);
             let mut direct_addr = None;
             if let Some(ref sock) = p2p_sock
                 && !peer_candidates.is_empty()
@@ -271,16 +361,17 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
             }
 
             if args.test_screen {
+                let mut video_assembler = farol_core::session_proto::VideoChunkAssembler::default();
                 let q = farol_core::session_proto::SessionMessage::QualityConfig {
                     max_fps: 30,
                     bitrate_kbps: 2000,
                     codec: farol_core::session_proto::VideoCodec::RawBgra,
                 };
-                let ct = cipher.encrypt(1, &q.encode()?)?;
+                let (relay_seq, ct) = cipher.encrypt_next(&q.encode()?)?;
                 let relay = Envelope::new(Message::Relay {
                     session: s,
                     from: device,
-                    seq: 1,
+                    seq: relay_seq,
                     payload: ct,
                 });
                 let (mut rs, mut rr) = connection.open_bi().await?;
@@ -291,7 +382,11 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                         .await;
 
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut got_frame = false;
                 loop {
+                    if got_frame {
+                        break;
+                    }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         bail!("timeout aguardando quadro de tela");
@@ -301,20 +396,86 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                             let env = read_envelope(&mut r2).await?;
                             if let Message::Relay { seq, payload, .. } = env.message {
                                 let pt = cipher.decrypt(seq, &payload)?;
-                                if let Ok(farol_core::session_proto::SessionMessage::VideoFrame {
-                                    width,
-                                    height,
-                                    codec,
-                                    data,
-                                    ..
-                                }) = farol_core::session_proto::SessionMessage::decode(&pt)
+                                if let Ok(smsg) =
+                                    farol_core::session_proto::SessionMessage::decode(&pt)
                                 {
-                                    println!(
-                                        "quadro recebido: {width}x{height} codec={codec:?} bytes={}",
-                                        data.len()
-                                    );
-                                    s2.finish().ok();
-                                    break;
+                                    match smsg {
+                                        farol_core::session_proto::SessionMessage::VideoFrame {
+                                            width,
+                                            height,
+                                            codec,
+                                            data,
+                                            ..
+                                        } => {
+                                            println!(
+                                                "\nquadro recebido: {width}x{height} codec={codec:?} bytes={}",
+                                                data.len()
+                                            );
+                                            got_frame = true;
+                                            s2.finish().ok();
+                                        }
+                                        smsg @ farol_core::session_proto::SessionMessage::VideoChunk {
+                                            ..
+                                        } => {
+                                            if let Some(farol_core::session_proto::SessionMessage::VideoFrame {
+                                                width,
+                                                height,
+                                                codec,
+                                                data,
+                                                ..
+                                            }) = video_assembler.push(smsg)
+                                            {
+                                                println!(
+                                                    "\nquadro recebido (VideoChunk remontado): {width}x{height} codec={codec:?} bytes={}",
+                                                    data.len()
+                                                );
+                                                got_frame = true;
+                                                s2.finish().ok();
+                                            }
+                                        }
+                                        farol_core::session_proto::SessionMessage::ChatMessage {
+                                            sender,
+                                            text,
+                                            ..
+                                        } => println!("chat recebido: {sender}: {text}"),
+                                        farol_core::session_proto::SessionMessage::ClipboardUpdate {
+                                            text,
+                                        } => println!("clipboard recebido: {} bytes", text.len()),
+                                        farol_core::session_proto::SessionMessage::FileAck {
+                                            transfer_id,
+                                            offset,
+                                        } => println!("file ack: {transfer_id} offset={offset}"),
+                                        farol_core::session_proto::SessionMessage::NoticeBoard {
+                                            notices,
+                                        } => {
+                                            for notice in notices {
+                                                match farol_core::ops::verify_notice(&notice, &notice_publisher)
+                                                {
+                                                    Ok(()) => println!(
+                                                        "aviso assinado ok: {} {}",
+                                                        notice.title, notice.body
+                                                    ),
+                                                    Err(err) => {
+                                                        println!("aviso invalido: {err}")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        farol_core::session_proto::SessionMessage::UpdateAvailable {
+                                            manifest,
+                                        } => match farol_core::ops::verify_update_package(
+                                            &manifest,
+                                            &[],
+                                            env!("CARGO_PKG_VERSION"),
+                                            &notice_publisher,
+                                        ) {
+                                            Ok(newer) => println!(
+                                                "update assinado verificado; anti-rollback ok; nova={newer}; NAO aplicado automaticamente"
+                                            ),
+                                            Err(err) => println!("update rejeitado: {err}"),
+                                        },
+                                        _ => {}
+                                    }
                                 }
                             }
                             s2.finish().ok();
@@ -325,12 +486,102 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                 }
             }
 
+            if let Some(text) = &args.chat {
+                send_session_message(
+                    &connection,
+                    device,
+                    s,
+                    &cipher,
+                    1,
+                    &farol_core::session_proto::SessionMessage::ChatMessage {
+                        sender: device.to_string(),
+                        text: text.clone(),
+                        timestamp_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    },
+                )
+                .await?;
+            }
+
+            if let Some(text) = &args.clipboard {
+                send_session_message(
+                    &connection,
+                    device,
+                    s,
+                    &cipher,
+                    1,
+                    &farol_core::session_proto::SessionMessage::ClipboardUpdate {
+                        text: text.clone(),
+                    },
+                )
+                .await?;
+            }
+
+            if let Some(path) = &args.send_file {
+                let data = std::fs::read(path)
+                    .with_context(|| format!("falha ao ler {}", path.display()))?;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("arquivo")
+                    .to_string();
+                let transfer_id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(1);
+                send_session_message(
+                    &connection,
+                    device,
+                    s,
+                    &cipher,
+                    1,
+                    &farol_core::session_proto::SessionMessage::FileOffer {
+                        transfer_id,
+                        name,
+                        size: data.len() as u64,
+                        sha256: farol_core::ops::sha256_bytes(&data),
+                    },
+                )
+                .await?;
+                wait_file_ack(&connection, &cipher, s, transfer_id, 0).await?;
+                let total = data
+                    .len()
+                    .div_ceil(farol_core::session_proto::CHUNK_DATA_MAX)
+                    .max(1);
+                for index in 0..total {
+                    let start = index * farol_core::session_proto::CHUNK_DATA_MAX;
+                    let end = (start + farol_core::session_proto::CHUNK_DATA_MAX).min(data.len());
+                    send_session_message(
+                        &connection,
+                        device,
+                        s,
+                        &cipher,
+                        2 + index as u64,
+                        &farol_core::session_proto::SessionMessage::FileChunk {
+                            transfer_id,
+                            offset: start as u64,
+                            data: data[start..end].to_vec(),
+                        },
+                    )
+                    .await?;
+                    wait_file_ack(&connection, &cipher, s, transfer_id, end as u64).await?;
+                }
+                // `FileAck` final + `FileReceiver::finish` no destino valida SHA-256 + `farol-downloads`.
+                println!(
+                    "arquivo enviado + FileAck verificado: {} bytes em {total} chunks sha256={:02x?}",
+                    data.len(),
+                    farol_core::ops::sha256_bytes(&data)
+                );
+            }
+
             if let Some(text) = &args.send {
-                let ct = cipher.encrypt(1, text.as_bytes())?;
+                let (relay_seq, ct) = cipher.encrypt_next(text.as_bytes())?;
                 let relay = Envelope::new(Message::Relay {
                     session: s,
                     from: device,
-                    seq: 1,
+                    seq: relay_seq,
                     payload: ct,
                 });
                 let (mut rs, mut rr) = connection.open_bi().await?;
@@ -355,9 +606,14 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                             } = env.message
                             {
                                 let pt = cipher.decrypt(seq, &payload)?;
+                                s2.finish().ok();
+                                // Ignora SessionMessage assinado (NoticeBoard/UpdateAvailable/etc.);
+                                // `--send` aguarda o eco raw do agente.
+                                if farol_core::session_proto::SessionMessage::decode(&pt).is_ok() {
+                                    continue;
+                                }
                                 let text = String::from_utf8_lossy(&pt);
                                 println!("relay recebido: from={from} payload={text}");
-                                s2.finish().ok();
                                 break;
                             }
                             s2.finish().ok();
@@ -416,9 +672,12 @@ async fn read_envelope(recv: &mut quinn::RecvStream) -> Result<Envelope> {
     let mut prefix = [0u8; LEN_PREFIX];
     recv.read_exact(&mut prefix).await?;
     let len = read_len_prefix(prefix);
+    tracing::warn!(len, "read_envelope: prefixo recebido");
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
-    Ok(decode_frame(&payload)?)
+    let env = decode_frame(&payload)?;
+    tracing::warn!(message = ?env.message, "read_envelope: envelope recebido");
+    Ok(env)
 }
 
 async fn write_envelope(send: &mut quinn::SendStream, envelope: &Envelope) -> Result<()> {

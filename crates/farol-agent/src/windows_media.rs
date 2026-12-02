@@ -19,6 +19,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 use crate::media::{InputInjector, ScreenCapturer};
+use farol_core::codec::fit_bgra_to_max_frame;
 
 /// Backend nativo Windows usando GDI e `SendInput`.
 pub struct WindowsMedia;
@@ -44,23 +45,27 @@ impl ScreenCapturer for WindowsMedia {
     }
 
     fn capture_frame(&mut self, monitor_id: u32, codec: VideoCodec) -> SessionMessage {
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let w_raw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        let h_raw = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+        let w = w_raw as u32;
+        let h = h_raw as u32;
+        let row_stride = (w as usize) * 4;
+        let total_est = row_stride * h as usize;
+        let mut buf = vec![0u8; total_est];
 
         unsafe {
             let hdc_screen = GetDC(null_mut());
             let hdc_mem = CreateCompatibleDC(hdc_screen);
-            let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+            let hbm = CreateCompatibleBitmap(hdc_screen, w_raw, h_raw);
             let old = SelectObject(hdc_mem, hbm);
 
-            let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc_mem, 0, 0, w_raw, h_raw, hdc_screen, 0, 0, SRCCOPY);
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down
+                    biWidth: w_raw as i32,
+                    biHeight: -(h_raw as i32), // top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -77,7 +82,7 @@ impl ScreenCapturer for WindowsMedia {
                 hdc_mem,
                 hbm,
                 0,
-                h as u32,
+                h_raw as u32,
                 buf.as_mut_ptr().cast(),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -89,13 +94,19 @@ impl ScreenCapturer for WindowsMedia {
             ReleaseDC(null_mut(), hdc_screen);
         }
 
+        // Sem codec nativo, reduz BGRA crua para caber no limite conservador.
+        // Isto e `RawBgra` menor, NAO VP9/H.264. `MAX_CONTROL_FRAME` 64KiB
+        // considera `SessionMessage::encode`, `Relay`, `SessionCipher`, `Envelope`.
+        let max_frame_bytes = farol_core::protocol::MAX_CONTROL_FRAME / 64;
+        let (dw, dh, data) = fit_bgra_to_max_frame(w, h, &buf, max_frame_bytes);
+
         SessionMessage::VideoFrame {
             monitor_id,
-            width: w as u32,
-            height: h as u32,
+            width: dw,
+            height: dh,
             codec,
             keyframe: true,
-            data: buf,
+            data,
         }
     }
 }

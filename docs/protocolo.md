@@ -1,6 +1,6 @@
 # Protocolo Farol (rascunho)
 
-Versao: 1 (rascunho da fase 1)
+Versao: 2 (rascunho; chave hibrida X25519 + ML-KEM-768 entregue no protocolo)
 Transporte: QUIC, ALPN `farol/1`, porta padrao UDP 47800
 Codificacao de controle: JSON UTF-8, um envelope por frame
 
@@ -140,5 +140,6 @@ entre tipos de mensagem.
 - Troca de chaves hibrida X25519 + ML-KEM-768: entregue no protocolo
   (`PROTOCOL_VERSION=2`, crate puro Rust `ml-kem`); teste
   `handshake_hibrido_x25519_ml_kem_768`.
-- Quadro de avisos e atualizacao assinada: entregue no protocolo
-  (`Ed25519` + anti-rollback SemVer); smoke E2E a fechar.
+- Quadro de avisos e atualizacao assinada: entregues no protocolo
+  (`Ed25519` + anti-rollback SemVer); smoke E2E de chat/aviso/atualizacao a
+  fechar.

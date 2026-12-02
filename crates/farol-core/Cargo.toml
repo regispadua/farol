@@ -15,6 +15,7 @@ chacha20poly1305.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+ml-kem = { version = "0.3.4", features = ["getrandom"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

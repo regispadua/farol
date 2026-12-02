@@ -4,15 +4,20 @@
 //! e operacao (Fase 5: quadro de avisos assinado e manifesto de atualizacao).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::crypto::SignatureBytes;
 use crate::error::Result;
 
+/// Bytes de dados por `VideoChunk`/`FileChunk`, conservador para JSON + `Relay` + cifra + `Envelope` < 64 KiB.
+pub const CHUNK_DATA_MAX: usize = 4096;
+
 /// Codec de video negociado na sessao.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
     /// Quadro bruto BGRA (fallback / teste).
+    #[default]
     RawBgra,
     /// VP9 por software (MIT/BSD).
     Vp9,
@@ -146,6 +151,31 @@ pub enum SessionMessage {
         /// Dados do quadro.
         data: Vec<u8>,
     },
+    /// Quadro de video fragmentado para respeitar `MAX_CONTROL_FRAME`.
+    VideoChunk {
+        /// ID unico do quadro por remetente/monitor.
+        frame_id: u64,
+        /// Monitor de origem.
+        monitor_id: u32,
+        /// Largura em pixels.
+        width: u32,
+        /// Altura em pixels.
+        height: u32,
+        /// Codec usado.
+        codec: VideoCodec,
+        /// Se e keyframe.
+        keyframe: bool,
+        /// Indice zero-based deste fragmento.
+        index: u32,
+        /// Total de fragmentos.
+        total: u32,
+        /// Tamanho total em bytes antes da fragmentacao.
+        total_len: u64,
+        /// SHA-256 do quadro completo.
+        sha256: [u8; 32],
+        /// Dados deste fragmento (`data.len() <= CHUNK_DATA_MAX`).
+        data: Vec<u8>,
+    },
     /// Evento de entrada (mouse/teclado).
     InputEvent {
         /// Evento.
@@ -213,6 +243,199 @@ impl SessionMessage {
     /// Desserializa a mensagem de sessao a partir de bytes decifrados.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         Ok(serde_json::from_slice(bytes)?)
+    }
+}
+
+/// Fragmenta um `VideoFrame` em `VideoChunk`s com SHA-256 e `total_len`.
+pub fn fragment_video_frame(
+    frame_id: u64,
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    keyframe: bool,
+    data: &[u8],
+) -> Vec<SessionMessage> {
+    let sha256 = sha256_bytes(data);
+    let total_len = data.len() as u64;
+    let total = data.len().div_ceil(CHUNK_DATA_MAX).max(1) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    for index in 0..total {
+        let start = (index as usize) * CHUNK_DATA_MAX;
+        let end = (start + CHUNK_DATA_MAX).min(data.len());
+        out.push(SessionMessage::VideoChunk {
+            frame_id,
+            monitor_id,
+            width,
+            height,
+            codec,
+            keyframe,
+            index,
+            total,
+            total_len,
+            sha256,
+            data: data[start..end].to_vec(),
+        });
+    }
+    out
+}
+
+/// Remonta `VideoChunk`s e verifica SHA-256 + `total_len`.
+#[derive(Default)]
+pub struct VideoChunkAssembler {
+    frame_id: Option<u64>,
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    keyframe: bool,
+    total: u32,
+    total_len: u64,
+    sha256: [u8; 32],
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+impl VideoChunkAssembler {
+    /// Adiciona um fragmento; retorna `VideoFrame` completo quando valido.
+    pub fn push(&mut self, chunk: SessionMessage) -> Option<SessionMessage> {
+        let SessionMessage::VideoChunk {
+            frame_id,
+            monitor_id,
+            width,
+            height,
+            codec,
+            keyframe,
+            index,
+            total,
+            total_len,
+            sha256,
+            data,
+        } = chunk
+        else {
+            return None;
+        };
+        if total == 0
+            || total as usize > (usize::MAX / CHUNK_DATA_MAX.max(1))
+            || data.len() > CHUNK_DATA_MAX
+            || index >= total
+        {
+            return None;
+        }
+        if self.frame_id != Some(frame_id)
+            || self.total != total
+            || self.total_len != total_len
+            || self.sha256 != sha256
+        {
+            self.frame_id = Some(frame_id);
+            self.monitor_id = monitor_id;
+            self.width = width;
+            self.height = height;
+            self.codec = codec;
+            self.keyframe = keyframe;
+            self.total = total;
+            self.total_len = total_len;
+            self.sha256 = sha256;
+            self.parts = vec![None; total as usize];
+        }
+        self.parts[index as usize] = Some(data);
+        if self.parts.iter().all(|p| p.is_some()) {
+            let mut full = Vec::new();
+            for part in self.parts.iter().flatten() {
+                full.extend_from_slice(part);
+            }
+            if full.len() as u64 == total_len && sha256_bytes(&full) == sha256 {
+                return Some(SessionMessage::VideoFrame {
+                    monitor_id,
+                    width,
+                    height,
+                    codec,
+                    keyframe,
+                    data: full,
+                });
+            }
+        }
+        None
+    }
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+/// Reassembly de `FileChunk` com `offset`, `size`, `FileOffer.sha256`.
+#[derive(Debug, Clone)]
+pub struct FileReceiver {
+    /// ID da transferencia.
+    pub transfer_id: u64,
+    /// Nome do arquivo (sanitizar antes de gravar).
+    pub name: String,
+    /// Tamanho total esperado.
+    pub size: u64,
+    /// SHA-256 esperado do arquivo completo.
+    pub sha256: [u8; 32],
+    parts: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl FileReceiver {
+    /// Cria receptor a partir de `FileOffer`.
+    pub fn new(transfer_id: u64, name: String, size: u64, sha256: [u8; 32]) -> Self {
+        Self {
+            transfer_id,
+            name,
+            size,
+            sha256,
+            parts: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Adiciona chunk; `data.len() <= CHUNK_DATA_MAX`. Retorna `FileAck` offset.
+    pub fn push_chunk(&mut self, offset: u64, data: Vec<u8>) -> Option<u64> {
+        if data.len() > CHUNK_DATA_MAX {
+            return None;
+        }
+        if offset + data.len() as u64 > self.size {
+            return None;
+        }
+        self.parts.insert(offset, data);
+        Some(self.next_offset())
+    }
+
+    /// Proximo offset contiguo esperado.
+    pub fn next_offset(&self) -> u64 {
+        let mut offset = 0u64;
+        for (&off, data) in &self.parts {
+            if off > offset {
+                break;
+            }
+            offset = offset.max(off + data.len() as u64);
+        }
+        offset
+    }
+
+    /// Reassembla arquivo, verifica `size` + SHA-256 contiguo.
+    pub fn finish(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut expected = 0u64;
+        for (&off, data) in &self.parts {
+            if off != expected {
+                return None;
+            }
+            out.extend_from_slice(data);
+            expected += data.len() as u64;
+        }
+        if out.len() as u64 == self.size
+            && expected == self.size
+            && sha256_bytes(&out) == self.sha256
+        {
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 

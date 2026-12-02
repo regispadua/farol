@@ -165,6 +165,15 @@ impl PublicKey {
             .map_err(|_| Error::InvalidKey)
     }
 
+    /// Le uma chave publica hexadecimal minuscula.
+    pub fn from_hex(text: &str) -> Result<Self> {
+        let bytes = HEXLOWER
+            .decode(text.as_bytes())
+            .map_err(|_| Error::InvalidKey)?;
+        let array: [u8; KEY_LEN] = bytes.try_into().map_err(|_| Error::InvalidKey)?;
+        Self::from_bytes(&array)
+    }
+
     /// Verifica uma assinatura sobre a mensagem.
     ///
     /// Usa verificacao estrita, que rejeita chaves e assinaturas malleaveis.

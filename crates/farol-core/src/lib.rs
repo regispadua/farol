@@ -18,7 +18,7 @@ pub mod protocol;
 pub mod session_proto;
 
 /// Versao do protocolo de fio. Muda quando a compatibilidade quebra.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Versao desta compilacao, vinda do `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

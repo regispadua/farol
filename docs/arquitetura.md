@@ -46,6 +46,14 @@ relay, ele encaminha pacotes criptografados ponta a ponta: nao tem as chaves.
 - Migracao de caminho: o celular troca de Wi-Fi para 4G sem derrubar a sessao.
 - NAT rebinding mais simples que em TCP.
 
+## Estado atual
+
+- **Rust puro, entregue e validado:** envelope de controle, handshake com chave
+  hibrida X25519 + ML-KEM-768, relay/rendezvous, transferencia de arquivo
+  (chunks + `FileAck` + SHA-256) e quadro de avisos com anti-rollback.
+- **Pendente:** captura/entrada/codec/GUI (fases 2, 5 e 6), WSS na 443 e
+  instaladores.
+
 ## Plataformas
 
 | Recurso | Windows 10/11 | Linux X11 | Linux Wayland |

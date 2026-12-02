@@ -44,6 +44,10 @@ struct Args {
     #[arg(long)]
     accept_all: bool,
 
+    /// Usa backend headless (sem tela real) para testes/smoke.
+    #[arg(long)]
+    headless: bool,
+
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
     log: String,
@@ -62,6 +66,9 @@ async fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(identity_store::default_data_dir);
     let (identity, created) = identity_store::load_or_create(&data_dir)?;
+    let identity = std::sync::Arc::new(identity);
+    // Chave dedicada para quadro de avisos + update; separada da identidade do dispositivo.
+    let notice_identity = std::sync::Arc::new(farol_core::crypto::Identity::generate());
     let public_key = identity.public_key();
     let device = public_key.device_id();
 
@@ -75,6 +82,7 @@ async fn main() -> Result<()> {
     println!("Dispositivo : {device}");
     println!("Impressao   : {}", public_key.fingerprint());
     println!("Dados       : {}", data_dir.display());
+    println!("NoticeKey   : {}", notice_identity.public_key());
 
     if created {
         println!();
@@ -85,7 +93,14 @@ async fn main() -> Result<()> {
     if args.register {
         let connection = do_register(&args, &data_dir, &identity).await?;
         println!("aguardando ofertas de conexao (Ctrl+C para sair)");
-        listen_loop(connection, device, args.accept_all).await?;
+        listen_loop(
+            connection,
+            identity,
+            notice_identity,
+            args.accept_all,
+            args.headless,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -184,10 +199,38 @@ async fn do_register(
     }
 }
 
+async fn send_session_message(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    seq: u64,
+    msg: &farol_core::session_proto::SessionMessage,
+) -> Result<()> {
+    let _ = seq;
+    let encoded = msg.encode()?;
+    let (relay_seq, payload) = cipher.encrypt_next(&encoded)?;
+    let resp = Envelope::new(Message::Relay {
+        session,
+        from: device,
+        seq: relay_seq,
+        payload,
+    });
+    resp.encode()?; // garante `Envelope::encode(...).len() < MAX_CONTROL_FRAME`
+    if let Ok((mut s, mut r)) = conn.open_bi().await {
+        let _ = write_envelope(&mut s, &resp).await;
+        let _ = s.finish();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), r.read_to_end(256)).await;
+    }
+    Ok(())
+}
+
 async fn listen_loop(
     connection: quinn::Connection,
-    device: farol_core::ids::DeviceId,
+    identity: std::sync::Arc<farol_core::crypto::Identity>,
+    notice_identity: std::sync::Arc<farol_core::crypto::Identity>,
     accept_all: bool,
+    headless: bool,
 ) -> Result<()> {
     let sessions: std::sync::Arc<
         tokio::sync::RwLock<
@@ -195,6 +238,11 @@ async fn listen_loop(
                 farol_core::ids::SessionId,
                 farol_core::crypto::session::SessionCipher,
             >,
+        >,
+    > = Default::default();
+    let file_receivers: std::sync::Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<u64, farol_core::session_proto::FileReceiver>,
         >,
     > = Default::default();
     loop {
@@ -205,16 +253,24 @@ async fn listen_loop(
             }
             stream = connection.accept_bi() => {
                 let (mut send, mut recv) = match stream {
-                    Ok(s) => s,
+                    Ok(s) => {
+                        tracing::warn!("accept_bi: stream recebido");
+                        println!("accept_bi: stream recebido");
+                        s
+                    }
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => return Ok(()),
                     Err(quinn::ConnectionError::ConnectionClosed(_)) => return Ok(()),
                     Err(err) => return Err(err.into()),
                 };
                 let conn = connection.clone();
+                let identity = identity.clone();
+                let notice_identity = notice_identity.clone();
                 let sessions = sessions.clone();
+                let file_receivers = file_receivers.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_stream(&conn, device, &sessions, &mut send, &mut recv, accept_all).await {
-                        tracing::debug!(%err, "stream do servidor encerrado");
+                    if let Err(err) = handle_server_stream(&conn, identity, notice_identity, &sessions, &file_receivers, &mut send, &mut recv, accept_all, headless).await {
+                        tracing::warn!(%err, "stream do servidor encerrado");
+                        println!("stream do servidor encerrado: {err}");
                     }
                 });
             }
@@ -222,21 +278,30 @@ async fn listen_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_stream(
     conn: &quinn::Connection,
-    device: farol_core::ids::DeviceId,
+    identity: std::sync::Arc<farol_core::crypto::Identity>,
+    notice_identity: std::sync::Arc<farol_core::crypto::Identity>,
     sessions: &tokio::sync::RwLock<
         std::collections::HashMap<
             farol_core::ids::SessionId,
             farol_core::crypto::session::SessionCipher,
         >,
     >,
+    file_receivers: &tokio::sync::RwLock<
+        std::collections::HashMap<u64, farol_core::session_proto::FileReceiver>,
+    >,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     accept_all: bool,
+    headless: bool,
 ) -> Result<()> {
+    let device = identity.public_key().device_id();
     let envelope = read_envelope(recv).await?;
     envelope.validate()?;
+    tracing::warn!(message = ?envelope.message, "read_envelope: mensagem recebida");
+    println!("read_envelope: mensagem recebida {:?}", envelope.message);
     match envelope.message {
         Message::ConnectOffer {
             session,
@@ -244,7 +309,10 @@ async fn handle_server_stream(
             from_key,
             permissions,
             ephemeral_key: peer_eph,
+            peer_ml_kem_public_key,
         } => {
+            tracing::warn!(%session, %from, ?permissions, "ConnectOffer recebido");
+            println!("ConnectOffer recebido sessao={session} de={from}");
             tracing::info!(%session, %from, ?permissions, "oferta de conexao recebida");
             println!(
                 "oferta: sessao={session} de={from} chave={}",
@@ -261,11 +329,16 @@ async fn handle_server_stream(
                 .and_then(|s| s.local_addr().ok())
                 .map(|a| vec![a.to_string()])
                 .unwrap_or_default();
+            let mut ml_kem_shared = [0u8; 32];
             let response = if let Some(ref eph) = eph {
                 println!("aceitando sessao {session}");
+                let (ml_kem_ciphertext, shared) =
+                    eph.encapsulate_ml_kem(&peer_ml_kem_public_key)?;
+                ml_kem_shared = shared;
                 Envelope::new(Message::ConnectAccept {
                     session,
                     ephemeral_key: eph.public_bytes(),
+                    ml_kem_ciphertext,
                     candidates,
                 })
             } else {
@@ -275,7 +348,11 @@ async fn handle_server_stream(
                     reason: farol_core::protocol::RejectReason::Denied,
                 })
             };
+            tracing::warn!("ConnectAccept: enviando resposta");
+            println!("ConnectAccept: enviando resposta");
             write_envelope(send, &response).await?;
+            tracing::warn!("ConnectAccept: write_envelope ok");
+            println!("ConnectAccept: write_envelope ok");
             if let Some(eph) = eph {
                 let ready = read_envelope(recv).await?;
                 ready.validate()?;
@@ -292,9 +369,11 @@ async fn handle_server_stream(
                     } else {
                         peer_eph
                     };
-                    let cipher = eph.derive_cipher(&key_to_use, &session, false);
+                    let cipher =
+                        eph.derive_cipher_hybrid(&key_to_use, &ml_kem_shared, &session, false);
                     if let Some(sock) = p2p_sock {
-                        let probe_cipher = eph.derive_cipher(&key_to_use, &session, false);
+                        let probe_cipher =
+                            eph.derive_cipher_hybrid(&key_to_use, &ml_kem_shared, &session, false);
                         tokio::spawn(async move {
                             let mut buf = [0u8; 512];
                             let deadline =
@@ -314,6 +393,57 @@ async fn handle_server_stream(
                     }
                     sessions.write().await.insert(session, cipher);
                     println!("sessao pronta: {session} peer={peer} papel={role:?}");
+
+                    // Fase 3/4 ponta a ponta: quadro de avisos assinado + atualização anti-rollback.
+                    let version = env!("CARGO_PKG_VERSION");
+                    let mut notice = farol_core::session_proto::SignedNotice {
+                        id: format!("session-{session}"),
+                        title: "Farol".into(),
+                        body: "Sessao pronta; protocolo hibrido X25519 + ML-KEM-768".into(),
+                        published_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+                    };
+                    let payload = farol_core::ops::notice_signing_payload(&notice);
+                    notice.signature =
+                        farol_core::crypto::SignatureBytes::from(notice_identity.sign(&payload));
+                    let mut manifest = farol_core::session_proto::UpdateManifest {
+                        version: version.into(),
+                        min_version: version.into(),
+                        sha256: farol_core::ops::sha256_bytes(b""),
+                        url: String::new(),
+                        signature: farol_core::crypto::SignatureBytes::from_bytes([0u8; 64]),
+                    };
+                    let update_payload = farol_core::ops::update_signing_payload(&manifest);
+                    manifest.signature = farol_core::crypto::SignatureBytes::from(
+                        notice_identity.sign(&update_payload),
+                    );
+                    if let Some(cipher) = sessions.read().await.get(&session) {
+                        send_session_message(
+                            conn,
+                            device,
+                            session,
+                            cipher,
+                            1,
+                            &farol_core::session_proto::SessionMessage::NoticeBoard {
+                                notices: vec![notice],
+                            },
+                        )
+                        .await?;
+                        send_session_message(
+                            conn,
+                            device,
+                            session,
+                            cipher,
+                            2,
+                            &farol_core::session_proto::SessionMessage::UpdateAvailable {
+                                manifest,
+                            },
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -335,28 +465,55 @@ async fn handle_server_stream(
                 match smsg {
                     farol_core::session_proto::SessionMessage::QualityConfig { codec, .. } => {
                         use crate::media::ScreenCapturer;
-                        #[cfg(target_os = "windows")]
-                        let mut capturer = crate::windows_media::WindowsMedia::new();
-                        #[cfg(target_os = "linux")]
-                        let mut capturer = crate::linux_media::LinuxMedia::new();
-                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                        let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
+                        let frame = if headless {
+                            let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
+                            capturer.capture_frame(0, codec)
+                        } else {
+                            #[cfg(target_os = "windows")]
+                            let mut capturer = crate::windows_media::WindowsMedia::new();
+                            #[cfg(target_os = "linux")]
+                            let mut capturer = crate::linux_media::LinuxMedia::new();
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                            let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
 
-                        let frame = capturer.capture_frame(0, codec);
-                        if let Ok(encoded) = frame.encode() {
-                            let reply_ct = {
+                            capturer.capture_frame(0, codec)
+                        };
+                        let messages = match frame {
+                            farol_core::session_proto::SessionMessage::VideoFrame {
+                                monitor_id,
+                                width,
+                                height,
+                                codec,
+                                keyframe,
+                                data,
+                            } => farol_core::session_proto::fragment_video_frame(
+                                seq, monitor_id, width, height, codec, keyframe, &data,
+                            ),
+                            other => vec![other],
+                        };
+                        for (i, msg) in messages.into_iter().enumerate() {
+                            let encoded = msg.encode()?;
+                            let _ = i;
+                            let (relay_seq, reply_ct) = {
                                 let guard = sessions.read().await;
                                 let Some(cipher) = guard.get(&session) else {
                                     return Ok(());
                                 };
-                                cipher.encrypt(seq + 1, &encoded)?
+                                cipher.encrypt_next(&encoded)?
                             };
                             let resp = Envelope::new(Message::Relay {
                                 session,
                                 from: device,
-                                seq: seq + 1,
+                                seq: relay_seq,
                                 payload: reply_ct,
                             });
+                            // Garante que o `Envelope` final cabe em `MAX_CONTROL_FRAME`.
+                            if resp.encode().is_err() {
+                                tracing::warn!(
+                                    "quadro de tela grande demais para MAX_CONTROL_FRAME; descartado"
+                                );
+                                continue;
+                            }
                             if let Ok((mut s, mut r)) = conn.open_bi().await {
                                 let _ = write_envelope(&mut s, &resp).await;
                                 let _ = s.finish();
@@ -380,6 +537,120 @@ async fn handle_server_stream(
                         injector.inject(&event);
                         tracing::info!(?event, "evento de entrada injetado");
                     }
+                    farol_core::session_proto::SessionMessage::ChatMessage {
+                        sender,
+                        text,
+                        timestamp_ms,
+                    } => {
+                        println!("chat: {sender}: {text}");
+                        if let Some(cipher) = sessions.read().await.get(&session) {
+                            let reply = farol_core::session_proto::SessionMessage::ChatMessage {
+                                sender: "agent".into(),
+                                text: format!("recebido: {text}"),
+                                timestamp_ms,
+                            };
+                            send_session_message(conn, device, session, cipher, 1, &reply).await?;
+                        }
+                    }
+                    farol_core::session_proto::SessionMessage::ClipboardUpdate { text } => {
+                        println!("clipboard recebido: {} bytes", text.len());
+                        if let Some(cipher) = sessions.read().await.get(&session) {
+                            send_session_message(
+                                conn,
+                                device,
+                                session,
+                                cipher,
+                                1,
+                                &farol_core::session_proto::SessionMessage::ClipboardUpdate {
+                                    text,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    farol_core::session_proto::SessionMessage::FileOffer {
+                        transfer_id,
+                        name,
+                        size,
+                        sha256,
+                    } => {
+                        file_receivers.write().await.insert(
+                            transfer_id,
+                            farol_core::session_proto::FileReceiver::new(
+                                transfer_id,
+                                name,
+                                size,
+                                sha256,
+                            ),
+                        );
+                        if let Some(cipher) = sessions.read().await.get(&session) {
+                            send_session_message(
+                                conn,
+                                device,
+                                session,
+                                cipher,
+                                1,
+                                &farol_core::session_proto::SessionMessage::FileAck {
+                                    transfer_id,
+                                    offset: 0,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    farol_core::session_proto::SessionMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data,
+                    } => {
+                        let ack_and_file = {
+                            let mut guard = file_receivers.write().await;
+                            if let Some(recv) = guard.get_mut(&transfer_id) {
+                                let ack = recv.push_chunk(offset, data);
+                                let file = recv.finish().map(|data| (recv.name.clone(), data));
+                                (ack, file, recv.next_offset())
+                            } else {
+                                (None, None, 0)
+                            }
+                        };
+                        if let Some(cipher) = sessions.read().await.get(&session) {
+                            let offset = ack_and_file.0.unwrap_or(ack_and_file.2);
+                            send_session_message(
+                                conn,
+                                device,
+                                session,
+                                cipher,
+                                1,
+                                &farol_core::session_proto::SessionMessage::FileAck {
+                                    transfer_id,
+                                    offset,
+                                },
+                            )
+                            .await?;
+                        }
+                        if let Some((name, data)) = ack_and_file.1 {
+                            let dir = std::path::PathBuf::from("farol-downloads");
+                            let _ = std::fs::create_dir_all(&dir);
+                            let safe_name = std::path::Path::new(&name)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                                .unwrap_or("arquivo");
+                            let path = dir.join(format!("{transfer_id}-{safe_name}"));
+                            match std::fs::write(&path, &data) {
+                                Ok(()) => println!(
+                                    "arquivo recebido: {} bytes sha256 ok -> {}",
+                                    data.len(),
+                                    path.display()
+                                ),
+                                Err(err) => tracing::warn!(%err, "falha ao gravar arquivo"),
+                            }
+                        }
+                    }
+                    farol_core::session_proto::SessionMessage::FileAck {
+                        transfer_id,
+                        offset,
+                    } => tracing::debug!(transfer_id, offset, "file ack"),
                     other => {
                         tracing::debug!(?other, "mensagem de sessao recebida");
                     }
@@ -390,17 +661,17 @@ async fn handle_server_stream(
             let text = String::from_utf8_lossy(&pt);
             println!("relay recebido: session={session} from={from} seq={seq} payload={text}");
             if !text.starts_with("echo:") {
-                let reply_ct = {
+                let (relay_seq, reply_ct) = {
                     let guard = sessions.read().await;
                     let Some(cipher) = guard.get(&session) else {
                         return Ok(());
                     };
-                    cipher.encrypt(seq + 1, format!("echo:{text}").as_bytes())?
+                    cipher.encrypt_next(format!("echo:{text}").as_bytes())?
                 };
                 let echo = Envelope::new(Message::Relay {
                     session,
                     from: device,
-                    seq: seq + 1,
+                    seq: relay_seq,
                     payload: reply_ct,
                 });
                 if let Ok((mut s, mut r)) = conn.open_bi().await {

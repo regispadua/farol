@@ -56,13 +56,12 @@ impl Registry {
     pub async fn remove_connection(&self, stable_id: usize) {
         let mut inner = self.inner.write().await;
         let mut by_conn = self.by_conn.write().await;
-        if let Some(device) = by_conn.remove(&stable_id) {
-            if inner
+        if let Some(device) = by_conn.remove(&stable_id)
+            && inner
                 .get(&device)
                 .is_some_and(|r| r.connection.stable_id() == stable_id)
-            {
-                inner.remove(&device);
-            }
+        {
+            inner.remove(&device);
         }
     }
 

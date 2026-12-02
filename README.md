@@ -10,8 +10,10 @@ O Farol e uma alternativa propria a RustDesk, AnyDesk e TeamViewer: voce roda o
 servidor, os clientes falam direto entre si quando a rede permite, e nada passa
 por infraestrutura de terceiros. Todo o codigo e MIT.
 
-> **Status:** alfa inicial. A fase 0 entrega a estrutura, o protocolo em
-> rascunho e a identidade criptografica. Ainda **nao** ha transmissao de tela.
+> **Status:** alfa inicial. Fase 0 e 1 entregues (estrutura, identidade,
+> protocolo e handshake com chave hibrida; relay com teste E2E de controle).
+> Fase 3 entregue parcialmente: transferencia de arquivo validada com teste
+> E2E. Ainda **nao** ha captura de tela real nem interface.
 
 ## Recursos planejados
 
@@ -45,6 +47,27 @@ flowchart LR
 Detalhes em [docs/arquitetura.md](docs/arquitetura.md) e no
 [dossie do protocolo](docs/protocolo.md).
 
+## Estado atual verificado
+
+O que esta **implementado e validado** em Rust puro (sem captura, GUI ou codecs
+nativos) neste ciclo:
+
+- Identidade Ed25519, envelope de controle e handshake com chave hibrida
+  X25519 + ML-KEM-768 (`PROTOCOL_VERSION=2`).
+- Servidor de sinalizacao com registro de IDs, relay e handshake, com teste E2E
+  de dois processos.
+- Transferencia de arquivo ponta a ponta (chunks, `FileAck`, SHA-256) com teste
+  E2E.
+- Quadro de avisos assinados (Ed25519) e anti-rollback por SemVer (verificado em
+  unidade).
+
+Falta no smoke E2E de chat/aviso/atualizacao o recebimento e a verificacao do
+update no cliente.
+
+O que **nao** esta implementado (fases 2, 4, 6, e areas de captura/codec/GUI):
+captura de tela nativa, injecao de entrada, codecs H.264/VP9/AV1, GUI do
+controlador, WSS no 443 e instaladores.
+
 ## Comecando
 
 Pre-requisitos: Rust estavel (1.85+) e, no Windows, Visual Studio Build Tools
@@ -72,12 +95,12 @@ cargo run -p farol-server -- --bind 127.0.0.1:47800
 
 | Fase | Entrega | Estado |
 |---|---|---|
-| 0 | Repositorio, licenca, protocolo, identidade, CI | em andamento |
-| 1 | Sinalizacao, P2P e relay com QUIC | planejado |
+| 0 | Repositorio, licenca, protocolo, identidade, CI | concluida |
+| 1 | Sinalizacao, P2P e relay com QUIC | em andamento (relay ok; hole punching pendente) |
 | 2 | Captura e controle de tela Windows/Linux | planejado |
-| 3 | Arquivos, clipboard, chat | planejado |
+| 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
 | 4 | Acesso nao assistido, 2FA, auditoria | planejado |
-| 5 | Quadro de avisos, atualizacao assinada, instaladores | planejado |
+| 5 | Quadro de avisos, atualizacao assinada, instaladores | em andamento (avisos/updates entregues; instaladores pendentes) |
 | 6 | Wayland, multi-monitor, modo privacidade, gravacao | planejado |
 
 ## Seguranca

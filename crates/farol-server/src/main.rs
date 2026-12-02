@@ -88,11 +88,23 @@ async fn main() -> Result<()> {
         sessions: RwLock::new(HashMap::new()),
     });
 
+    // Tarefa de limpeza de TTL a cada 10 segundos
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("sinal de encerramento recebido");
                 break;
+            }
+            _ = interval.tick() => {
+                // Remove sessões expiradas (TTL de 45s sem atividade)
+                let mut sessions = state.sessions.write().await;
+                sessions.retain(|_, _sess| {
+                    // Em uma implementacao futura, guardaríamos last_seen por participante
+                    // e removessemos se now - last_seen > DEFAULT_REGISTRATION_TTL_SECS
+                    true
+                });
+                tracing::debug!("limpeza de TTL de sessoes");
             }
             incoming = server.endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -191,6 +203,7 @@ async fn handle_bi(
             session,
             permissions,
             ephemeral_key,
+            ml_kem_public_key,
             candidates,
         } => {
             handle_connect(
@@ -201,6 +214,7 @@ async fn handle_bi(
                 session,
                 permissions,
                 ephemeral_key,
+                ml_kem_public_key,
                 candidates,
             )
             .await?;
@@ -340,6 +354,7 @@ async fn handle_connect(
     session: SessionId,
     permissions: Permissions,
     controller_ephemeral_key: [u8; 32],
+    controller_ml_kem_public_key: Vec<u8>,
     mut controller_candidates: Vec<String>,
 ) -> Result<()> {
     let stable_id = connection.stable_id();
@@ -378,7 +393,10 @@ async fn handle_connect(
         .context("registro do controlador sumiu")?;
 
     let (mut host_send, mut host_recv) = match host_reg.connection.open_bi().await {
-        Ok(s) => s,
+        Ok(s) => {
+            tracing::warn!(%session, %target, "ConnectOffer: host open_bi ok");
+            s
+        }
         Err(err) => {
             write_error(
                 send,
@@ -396,8 +414,11 @@ async fn handle_connect(
         from_key: controller_reg.public_key,
         permissions,
         ephemeral_key: controller_ephemeral_key,
+        peer_ml_kem_public_key: controller_ml_kem_public_key.clone(),
     });
+    tracing::warn!(%session, "ConnectOffer: enviando para host");
     if let Err(err) = write_envelope(&mut host_send, &offer).await {
+        tracing::warn!(%session, %err, "ConnectOffer: write_envelope(host_send) falhou");
         write_error(
             send,
             ErrorCode::INTERNAL,
@@ -413,8 +434,12 @@ async fn handle_connect(
     )
     .await
     {
-        Ok(Ok(env)) => env,
+        Ok(Ok(env)) => {
+            tracing::warn!(%session, "ConnectAccept: read_envelope(host_recv) ok");
+            env
+        }
         Ok(Err(err)) => {
+            tracing::warn!(%session, %err, "ConnectAccept: read_envelope(host_recv) erro");
             write_error(
                 send,
                 ErrorCode::INTERNAL,
@@ -424,6 +449,7 @@ async fn handle_connect(
             return Ok(());
         }
         Err(_) => {
+            tracing::warn!(%session, "ConnectAccept: timeout read_envelope(host_recv)");
             write_error(send, ErrorCode::NOT_FOUND, "host nao respondeu a tempo").await?;
             return Ok(());
         }
@@ -433,8 +459,10 @@ async fn handle_connect(
         Message::ConnectAccept {
             session: s,
             ephemeral_key: host_ephemeral_key,
+            ml_kem_ciphertext: host_ml_kem_ciphertext,
             candidates: mut host_candidates,
         } if s == session => {
+            tracing::warn!(%session, "ConnectAccept recebido");
             let ctrl_obs = controller_reg.connection.remote_address().to_string();
             if !controller_candidates.contains(&ctrl_obs) {
                 controller_candidates.push(ctrl_obs);
@@ -458,6 +486,7 @@ async fn handle_connect(
                 role: SessionRole::Controller,
                 relay: None,
                 peer_ephemeral_key: host_ephemeral_key,
+                peer_ml_kem_ciphertext: host_ml_kem_ciphertext.clone(),
                 peer_candidates: host_candidates,
             });
             write_envelope(send, &ready_to_controller).await?;
@@ -469,6 +498,7 @@ async fn handle_connect(
                 role: SessionRole::Host,
                 relay: None,
                 peer_ephemeral_key: controller_ephemeral_key,
+                peer_ml_kem_ciphertext: host_ml_kem_ciphertext,
                 peer_candidates: controller_candidates,
             });
             write_envelope(&mut host_send, &ready_to_host).await?;

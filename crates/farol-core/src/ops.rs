@@ -38,6 +38,21 @@ pub fn verify_notice(notice: &SignedNotice, publisher: &PublicKey) -> Result<()>
     publisher.verify(&payload, &sig)
 }
 
+/// Verifica `verify_update_manifest` + SHA-256 do pacote baixado.
+/// Nunca executa nada; `data` e o pacote a validar antes de qualquer aplicacao.
+pub fn verify_update_package(
+    manifest: &UpdateManifest,
+    data: &[u8],
+    current_version: &str,
+    maintainer: &PublicKey,
+) -> Result<bool> {
+    let newer = verify_update_manifest(manifest, current_version, maintainer)?;
+    if sha256_bytes(data) != manifest.sha256 {
+        return Err(Error::InvalidKey);
+    }
+    Ok(newer)
+}
+
 /// Payload canonico assinado em um `UpdateManifest`.
 pub fn update_signing_payload(manifest: &UpdateManifest) -> Vec<u8> {
     let mut buf = Vec::new();

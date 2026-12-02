@@ -112,6 +112,9 @@ pub enum Message {
         /// Chave publica efemera X25519 do controlador.
         #[serde(default)]
         ephemeral_key: [u8; 32],
+        /// Chave publica ML-KEM-768 do controlador (pure-Rust `ml-kem`, FIPS 203).
+        #[serde(default)]
+        ml_kem_public_key: Vec<u8>,
         /// Candidatos de endereco UDP do controlador para tentativa direta.
         #[serde(default)]
         candidates: Vec<String>,
@@ -129,6 +132,9 @@ pub enum Message {
         /// Chave publica efemera X25519 de quem pediu.
         #[serde(default)]
         ephemeral_key: [u8; 32],
+        /// Chave publica ML-KEM-768 de quem pediu.
+        #[serde(default)]
+        peer_ml_kem_public_key: Vec<u8>,
     },
     /// Host aceita a sessao.
     ConnectAccept {
@@ -137,6 +143,9 @@ pub enum Message {
         /// Chave publica efemera X25519 do host.
         #[serde(default)]
         ephemeral_key: [u8; 32],
+        /// Ciphertext ML-KEM-768 para a chave publica do controlador.
+        #[serde(default)]
+        ml_kem_ciphertext: Vec<u8>,
         /// Candidatos de endereco UDP do host para tentativa direta.
         #[serde(default)]
         candidates: Vec<String>,
@@ -163,6 +172,9 @@ pub enum Message {
         /// Chave publica efemera X25519 do par remoto.
         #[serde(default)]
         peer_ephemeral_key: [u8; 32],
+        /// Ciphertext ML-KEM-768 do handshake hibrido.
+        #[serde(default)]
+        peer_ml_kem_ciphertext: Vec<u8>,
         /// Candidatos de endereco UDP do par remoto para tentativa direta.
         #[serde(default)]
         peer_candidates: Vec<String>,
@@ -383,6 +395,7 @@ mod tests {
             session: uuid::Uuid::new_v4(),
             permissions: Permissions::VIEW_ONLY,
             ephemeral_key: [1u8; 32],
+            ml_kem_public_key: vec![],
             candidates: vec!["127.0.0.1:50000".into()],
         };
         let envelope = Envelope::new(message.clone());
@@ -471,6 +484,7 @@ mod tests {
             from_key: from.public_key(),
             permissions: Permissions::FULL,
             ephemeral_key: [2u8; 32],
+            peer_ml_kem_public_key: vec![],
         });
         let decoded = Envelope::decode(&offer.encode().expect("codifica")).expect("decodifica");
         assert_eq!(offer.message, decoded.message);
@@ -482,6 +496,7 @@ mod tests {
             role: SessionRole::Controller,
             relay: Some("127.0.0.1:47800".into()),
             peer_ephemeral_key: [3u8; 32],
+            peer_ml_kem_ciphertext: vec![],
             peer_candidates: vec!["127.0.0.1:50001".into()],
         });
         let decoded = Envelope::decode(&ready.encode().expect("codifica")).expect("decodifica");
