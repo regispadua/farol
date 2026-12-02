@@ -4,6 +4,9 @@ mod identity_store;
 #[allow(dead_code)]
 mod media;
 mod quic;
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+mod windows_media;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
