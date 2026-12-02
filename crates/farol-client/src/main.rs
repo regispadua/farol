@@ -92,6 +92,23 @@ struct Args {
     #[arg(long)]
     update_dir: Option<PathBuf>,
 
+    /// CA (PEM) fixa para baixar o pacote por HTTPS; sem ela, raizes do SO.
+    #[arg(long)]
+    update_ca: Option<PathBuf>,
+
+    /// Permite baixar o pacote por http:// (sem TLS; integridade pelo SHA-256 assinado).
+    #[arg(long)]
+    allow_http_update: bool,
+
+    /// CA (PEM) do certificado WSS do servidor. Com ela o TLS do WSS e
+    /// verificado e `--insecure` deixa de ser necessario para o WSS.
+    #[arg(long, env = "FAROL_WSS_CA")]
+    wss_ca: Option<PathBuf>,
+
+    /// Nome (SAN) esperado no certificado WSS. Padrao: host de `--wss`.
+    #[arg(long)]
+    wss_name: Option<String>,
+
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
     log: String,
@@ -153,6 +170,7 @@ fn handle_update(
     manifest: &farol_core::session_proto::UpdateManifest,
     maintainer: &farol_core::crypto::PublicKey,
     update_dir: Option<&Path>,
+    fetch_opts: &farol_update::FetchOptions,
 ) {
     let current = env!("CARGO_PKG_VERSION");
     let newer = match farol_core::ops::verify_update_manifest(manifest, current, maintainer) {
@@ -171,7 +189,11 @@ fn handle_update(
     let Some(dir) = update_dir else {
         return;
     };
-    match stage_update(manifest, maintainer, current, dir) {
+    // download (https/file, http so com opt-in) e bloqueante: fora do reator
+    let result = tokio::task::block_in_place(|| {
+        stage_update(manifest, maintainer, current, dir, fetch_opts)
+    });
+    match result {
         Ok(path) => println!(
             "update preparado (nao executado): versao={} -> {}",
             manifest.version,
@@ -181,17 +203,16 @@ fn handle_update(
     }
 }
 
-fn read_update_package(url: &str) -> Result<Vec<u8>> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        bail!("download HTTP(S) de pacote ainda nao implementado: {url}");
-    }
-    let path = match url.strip_prefix("file://") {
-        // file:///C:/x -> C:/x no Windows; file:///opt/x -> /opt/x no Unix
-        Some(rest) if cfg!(windows) && rest.len() > 3 && rest.as_bytes()[2] == b':' => &rest[1..],
-        Some(rest) => rest,
-        None => url,
-    };
-    std::fs::read(path).with_context(|| format!("falha ao ler pacote {path}"))
+/// Opcoes de download do pacote a partir dos argumentos do cliente.
+fn update_fetch_options(args: &Args) -> Result<farol_update::FetchOptions> {
+    Ok(farol_update::FetchOptions {
+        allow_http: args.allow_http_update,
+        ca_roots: match &args.update_ca {
+            Some(p) => farol_update::load_ca_pem(p)?,
+            None => Vec::new(),
+        },
+        ..farol_update::FetchOptions::default()
+    })
 }
 
 fn stage_update(
@@ -199,36 +220,31 @@ fn stage_update(
     maintainer: &farol_core::crypto::PublicKey,
     current: &str,
     dir: &Path,
+    opts: &farol_update::FetchOptions,
 ) -> Result<PathBuf> {
-    let data = read_update_package(&manifest.url)?;
-    farol_core::ops::verify_update_package(manifest, &data, current, maintainer)?;
-    let version: String = manifest
-        .version
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-        .collect();
-    std::fs::create_dir_all(dir).with_context(|| format!("falha ao criar {}", dir.display()))?;
-    let final_path = dir.join(format!("farol-{version}.update"));
-    let part = dir.join(format!("farol-{version}.update.part"));
-    std::fs::write(&part, &data).with_context(|| format!("falha ao gravar {}", part.display()))?;
-    std::fs::rename(&part, &final_path)?;
-    Ok(final_path)
+    farol_update::stage(manifest, maintainer, current, dir, opts)
 }
 
 /// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
 async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
-    let wss = args
-        .wss
-        .as_deref()
-        .map(farol_wss::parse_wss_target)
-        .transpose()?;
+    let wss = match args.wss.as_deref() {
+        Some(text) => Some((
+            farol_wss::parse_wss_target(text)?,
+            farol_wss::ClientTls::from_options(
+                args.wss_ca.as_deref(),
+                args.wss_name.as_deref(),
+                text,
+                args.insecure,
+            )?,
+        )),
+        None => None,
+    };
     let (connection, transport) = farol_wss::connect_with_fallback(
         endpoint,
         args.server,
         wss,
         args.force_wss,
         std::time::Duration::from_millis(args.quic_timeout_ms),
-        args.insecure,
     )
     .await?;
     println!("transporte: {transport}");
@@ -494,6 +510,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                 None => peer_key,
             };
             let cipher = eph.derive_cipher_hybrid(&peer_ephemeral_key, &ml_kem_shared, &s, true);
+            let update_opts = update_fetch_options(args)?;
             let mut direct_addr = None;
             if let Some(ref sock) = p2p_sock
                 && !peer_candidates.is_empty()
@@ -657,6 +674,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                                                 &manifest,
                                                 &notice_publisher,
                                                 args.update_dir.as_deref(),
+                                                &update_opts,
                                             );
                                         }
                                         farol_core::session_proto::SessionMessage::AudioChunk {
@@ -915,6 +933,7 @@ mod tests {
         std::fs::write(&pkg, b"conteudo-do-pacote").unwrap();
         let maint = Identity::generate();
         let out = dir.join("staged");
+        let opts = farol_update::FetchOptions::default();
 
         let m = manifest_for(
             &maint,
@@ -922,18 +941,18 @@ mod tests {
             b"conteudo-do-pacote",
             format!("file://{}", pkg.display()),
         );
-        let staged = stage_update(&m, &maint.public_key(), "0.1.0", &out).unwrap();
+        let staged = stage_update(&m, &maint.public_key(), "0.1.0", &out, &opts).unwrap();
         assert_eq!(std::fs::read(&staged).unwrap(), b"conteudo-do-pacote");
         assert!(staged.ends_with("farol-9.9.9.update"));
 
         // pacote trocado depois da assinatura
         std::fs::write(&pkg, b"conteudo-malicioso").unwrap();
-        let err = stage_update(&m, &maint.public_key(), "0.1.0", &out).unwrap_err();
+        let err = stage_update(&m, &maint.public_key(), "0.1.0", &out, &opts).unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
 
-        // HTTP ainda nao suportado: erro explicito, nada baixado
-        let m_http = manifest_for(&maint, "9.9.9", b"x", "https://example.com/p".into());
-        assert!(stage_update(&m_http, &maint.public_key(), "0.1.0", &out).is_err());
+        // http:// sem opt-in: recusado antes de qualquer rede
+        let m_http = manifest_for(&maint, "9.9.9", b"x", "http://127.0.0.1:9/p".into());
+        assert!(stage_update(&m_http, &maint.public_key(), "0.1.0", &out, &opts).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,117 @@
+# Operacao do Farol
+
+Guia de implantacao do servidor, TLS do fallback WSS, porta 443 no Linux e
+atualizacao assinada. Estado de validacao no fim do documento.
+
+## 1. Portas
+
+| Porta | Protocolo | Uso |
+|---|---|---|
+| 47800 | UDP | QUIC: sinalizacao, relay e sessao (caminho preferido) |
+| 443 | TCP | WSS: o mesmo QUIC tunelado quando UDP esta bloqueado |
+
+Firewall (exemplo `ufw`): `sudo ufw allow 47800/udp && sudo ufw allow 443/tcp`.
+
+## 2. TLS do WSS
+
+Servidor com certificado real (Let's Encrypt, CA corporativa):
+
+```sh
+farol-server --wss-bind 0.0.0.0:443 \
+  --wss-cert /etc/farol/fullchain.pem --wss-key /etc/farol/privkey.pem
+```
+
+Sem `--wss-cert/--wss-key` o servidor usa certificado autoassinado (so desenvolvimento).
+Chave aceita em PEM PKCS#8, PKCS#1 ou SEC1.
+
+Cliente e agente:
+
+```sh
+farol-client --connect <ID> --server srv:47800 --wss farol.exemplo.com \
+  --wss-ca /etc/farol/ca.pem --wss-name farol.exemplo.com --insecure
+```
+
+- `--wss-ca`: CA(s) em PEM que assinam o certificado do WSS. Com ela o TLS do WSS
+  e **verificado** (cadeia + nome); certificado de outra CA ou nome diferente e recusado.
+- `--wss-name`: nome esperado no certificado (padrao: host de `--wss`).
+- `--insecure` continua necessario **para o QUIC** (verificacao do certificado QUIC
+  pendente). A identidade do servidor no QUIC e garantida por HelloAck assinado +
+  TOFU; o conteudo da sessao e cifrado ponta a ponta (X25519 + ML-KEM-768).
+- Sem `--wss-ca` e sem `--insecure`, o WSS e recusado.
+
+## 3. Porta 443 no Linux
+
+Portas abaixo de 1024 exigem `CAP_NET_BIND_SERVICE`. Opcoes, da preferida:
+
+1. **systemd** (recomendado): `deploy/systemd/farol-server.service` concede
+   `AmbientCapabilities=CAP_NET_BIND_SERVICE` so ao servico, rodando como usuario
+   `farol`, com endurecimento (`ProtectSystem=strict`, `NoNewPrivileges`, etc.).
+2. **setcap** no binario: `sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/farol-server`
+   (refazer a cada atualizacao do binario).
+3. **Proxy TCP com passthrough** (443 compartilhada com um site): encaminhe por SNI,
+   sem terminar TLS, para `--wss-bind 127.0.0.1:8443`. Exemplo nginx:
+
+   ```nginx
+   stream {
+     map $ssl_preread_server_name $farol_upstream {
+       farol.exemplo.com 127.0.0.1:8443;
+       default           127.0.0.1:8444;   # site HTTPS existente
+     }
+     server { listen 443; ssl_preread on; proxy_pass $farol_upstream; }
+   }
+   ```
+
+   Terminar TLS no proxy e repassar WebSocket em claro **nao** e suportado: o
+   servidor sempre fala TLS no WSS.
+
+Erro tipico sem a capacidade: `nao foi possivel escutar WSS em 0.0.0.0:443
+(porta 443 no Linux exige CAP_NET_BIND_SERVICE)`.
+
+## 4. Atualizacao assinada
+
+Mantenedor (fora das maquinas atendidas):
+
+```sh
+farol-publish new-key --out mantenedor.key          # imprime a chave publica
+farol-publish sign-update --key mantenedor.key --version 0.2.0 --min-version 0.1.0 \
+  --package farol-agent-0.2.0 --url https://dl.exemplo.com/farol-agent-0.2.0 --out manifest.json
+```
+
+Host:
+
+```sh
+# obtem manifesto + pacote, verifica assinatura, anti-rollback e SHA-256; nao executa
+farol-update fetch --manifest https://dl.exemplo.com/manifest.json --key <hex> \
+  --current-version 0.1.0 --dir /var/lib/farol/staged [--ca ca.pem]
+
+# aplica com backup; testa o binario novo e reverte sozinho se falhar
+farol-update apply --manifest https://dl.exemplo.com/manifest.json \
+  --package /var/lib/farol/staged/farol-0.2.0.update --key <hex> --current-version 0.1.0 \
+  --target /usr/local/bin/farol-agent --state-dir /var/lib/farol/update \
+  --health-arg=--version
+
+farol-update status   --state-dir /var/lib/farol/update
+farol-update rollback --state-dir /var/lib/farol/update   # acao local explicita
+```
+
+- Origens: `https://` (raizes do SO ou `--ca` fixa), `file://`/caminho local;
+  `http://` so com `--allow-http` (integridade pelo SHA-256 assinado, sem sigilo).
+- Limite de tamanho: `--max-bytes` (padrao 256 MiB); manifesto ate 64 KiB.
+- Anti-rollback persistente: `update-state.json` guarda a maior versao aplicada;
+  manifestos abaixo dela sao recusados mesmo apos `rollback`.
+- `rollback` restaura o backup apenas se o SHA-256 conferir com o registrado.
+- No Windows o executavel em uso e renomeado para `<alvo>.old` e o novo entra no lugar.
+- O agente aceita `--update-manifest https://...` (com `--update-ca`) e o cliente
+  `--update-dir`/`--update-ca` para preparar pacotes recebidos na sessao.
+
+## 5. Estado de validacao
+
+| Item | Validado | Como |
+|---|---|---|
+| Download HTTPS com CA fixa, CA errada recusada, limite, http opt-in | sim | testes unitarios e de integracao `farol-update` |
+| Manifesto (agente) e pacote (cliente) por HTTPS em sessao real | sim | E2E `tests/fase6_operacao.rs` |
+| apply/teste de saude/reversao automatica/rollback/piso persistente | sim (Windows) | `farol-update/tests/cli.rs` |
+| WSS com certificado PEM e TLS verificado (CA + nome) | sim | unitario `farol-wss` + E2E |
+| WSS na porta 443 real | sim (Windows) | teste manual da Fase 5 |
+| Porta 443 no Linux via systemd/setcap/proxy | **nao** | sem ambiente Linux nesta validacao |
+| Verificacao do certificado QUIC | **nao implementado** | `--insecure` ainda exigido |

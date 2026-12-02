@@ -1,0 +1,55 @@
+# Unidade systemd do servidor Farol (sinalizacao QUIC + fallback WSS na 443).
+#
+# Instalacao (exemplo):
+#   sudo useradd --system --home /var/lib/farol --shell /usr/sbin/nologin farol
+#   sudo install -m 0755 farol-server /usr/local/bin/farol-server
+#   sudo install -d -o farol -g farol -m 0700 /var/lib/farol /etc/farol
+#   # certificado/cadeia e chave PEM legiveis apenas pelo usuario farol:
+#   sudo install -o farol -g farol -m 0600 fullchain.pem privkey.pem /etc/farol/
+#   sudo cp farol-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now farol-server
+#
+# A porta 443 (< 1024) exige CAP_NET_BIND_SERVICE: concedida abaixo apenas a
+# este servico, sem rodar como root e sem `setcap` no binario.
+
+[Unit]
+Description=Farol - servidor de sinalizacao e relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=farol
+Group=farol
+ExecStart=/usr/local/bin/farol-server \
+    --bind 0.0.0.0:47800 \
+    --wss-bind 0.0.0.0:443 \
+    --wss-cert /etc/farol/fullchain.pem \
+    --wss-key /etc/farol/privkey.pem \
+    --data-dir /var/lib/farol \
+    --log info
+Restart=on-failure
+RestartSec=3
+
+# Porta 443 sem root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Endurecimento
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/farol
+ReadOnlyPaths=/etc/farol
+
+[Install]
+WantedBy=multi-user.target

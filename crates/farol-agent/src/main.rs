@@ -46,6 +46,15 @@ struct Args {
     #[arg(long, env = "FAROL_WSS")]
     wss: Option<String>,
 
+    /// CA (PEM) do certificado WSS do servidor. Com ela o TLS do WSS e
+    /// verificado e `--insecure` deixa de ser necessario para o WSS.
+    #[arg(long, env = "FAROL_WSS_CA")]
+    wss_ca: Option<PathBuf>,
+
+    /// Nome (SAN) esperado no certificado WSS. Padrao: host de `--wss`.
+    #[arg(long)]
+    wss_name: Option<String>,
+
     /// Usa WSS direto, sem tentar QUIC antes.
     #[arg(long)]
     force_wss: bool,
@@ -58,9 +67,18 @@ struct Args {
     #[arg(long)]
     notices: Option<PathBuf>,
 
-    /// Arquivo JSON com manifesto de atualizacao assinado (`farol-publish`).
+    /// Manifesto de atualizacao assinado (`farol-publish`): caminho, `file://`,
+    /// `https://` ou `http://` (este so com `--allow-http-update`).
     #[arg(long)]
-    update_manifest: Option<PathBuf>,
+    update_manifest: Option<String>,
+
+    /// CA (PEM) fixa para obter o manifesto por HTTPS; sem ela, raizes do SO.
+    #[arg(long)]
+    update_ca: Option<PathBuf>,
+
+    /// Permite obter o manifesto por http:// (a assinatura continua obrigatoria).
+    #[arg(long)]
+    allow_http_update: bool,
 
     /// Aceita todas as ofertas de conexao (fase 1D, sem prompt).
     #[arg(long)]
@@ -217,16 +235,19 @@ fn load_publications(args: &Args) -> Result<()> {
         None => None,
     };
     let manifest = match &args.update_manifest {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("falha ao ler {}", path.display()))?;
-            let m: farol_core::session_proto::UpdateManifest =
-                serde_json::from_str(&text).context("--update-manifest: JSON invalido")?;
-            println!(
-                "Atualizacao : manifesto {} de {}",
-                m.version,
-                path.display()
-            );
+        Some(source) => {
+            let opts = farol_update::FetchOptions {
+                allow_http: args.allow_http_update,
+                ca_roots: match &args.update_ca {
+                    Some(p) => farol_update::load_ca_pem(p)?,
+                    None => Vec::new(),
+                },
+                ..farol_update::FetchOptions::default()
+            };
+            // obtencao bloqueante (https/file), feita uma vez na partida
+            let m = tokio::task::block_in_place(|| farol_update::fetch_manifest(source, &opts))
+                .context("--update-manifest")?;
+            println!("Atualizacao : manifesto {} de {source}", m.version);
             Some(m)
         }
         None => None,
@@ -237,18 +258,24 @@ fn load_publications(args: &Args) -> Result<()> {
 
 /// QUIC direto; se UDP estiver bloqueado, o mesmo QUIC via WSS (Fase 5).
 async fn connect_server(args: &Args, endpoint: &quinn::Endpoint) -> Result<quinn::Connection> {
-    let wss = args
-        .wss
-        .as_deref()
-        .map(farol_wss::parse_wss_target)
-        .transpose()?;
+    let wss = match args.wss.as_deref() {
+        Some(text) => Some((
+            farol_wss::parse_wss_target(text)?,
+            farol_wss::ClientTls::from_options(
+                args.wss_ca.as_deref(),
+                args.wss_name.as_deref(),
+                text,
+                args.insecure,
+            )?,
+        )),
+        None => None,
+    };
     let (connection, transport) = farol_wss::connect_with_fallback(
         endpoint,
         args.server,
         wss,
         args.force_wss,
         std::time::Duration::from_millis(args.quic_timeout_ms),
-        args.insecure,
     )
     .await?;
     println!("transporte: {transport}");

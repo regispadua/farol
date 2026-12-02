@@ -40,6 +40,14 @@ struct Args {
     #[arg(long, env = "FAROL_WSS_BIND")]
     wss_bind: Option<SocketAddr>,
 
+    /// Certificado TLS (PEM, com cadeia) do WSS. Sem ele, autoassinado (dev).
+    #[arg(long, env = "FAROL_WSS_CERT", requires = "wss_key")]
+    wss_cert: Option<PathBuf>,
+
+    /// Chave privada (PEM) do certificado WSS.
+    #[arg(long, env = "FAROL_WSS_KEY", requires = "wss_cert")]
+    wss_key: Option<PathBuf>,
+
     /// Diretorio de dados (identidade do servidor).
     #[arg(long, env = "FAROL_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -108,8 +116,20 @@ async fn main() -> Result<()> {
             .with_context(|| {
                 format!("nao foi possivel escutar WSS em {wss_bind} (porta 443 no Linux exige CAP_NET_BIND_SERVICE)")
             })?;
-        let (certs, key) = quic::self_signed_cert()?;
-        let tls = farol_wss::server_tls_config(certs, key.into())?;
+        let tls = match (&args.wss_cert, &args.wss_key) {
+            (Some(cert), Some(key)) => {
+                println!("WSS TLS: certificado {}", cert.display());
+                farol_wss::server_tls_config(
+                    farol_wss::load_pem_certs(cert)?,
+                    farol_wss::load_pem_key(key)?,
+                )?
+            }
+            _ => {
+                println!("WSS TLS: autoassinado (desenvolvimento; use --wss-cert/--wss-key)");
+                let (certs, key) = quic::self_signed_cert()?;
+                farol_wss::server_tls_config(certs, key.into())?
+            }
+        };
         println!("WSS fallback: {} -> {quic_target}", listener.local_addr()?);
         tracing::info!(address = %listener.local_addr()?, %quic_target, "escutando WSS (fallback)");
         tokio::spawn(async move {

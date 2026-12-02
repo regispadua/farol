@@ -51,8 +51,12 @@
 - [x] Quadro de avisos assinado com chave Ed25519 dedicada do mantenedor (`farol-publish`), aviso forjado e aviso datado no futuro recusados; E2E `tests/fase5.rs`
 - [x] Atualizacao remota com manifesto assinado: anti-rollback SemVer, versao minima, SHA-256 do pacote, preparo em `--update-dir` **sem executar**; rollback e pacote adulterado recusados em E2E
 - [x] Fallback WSS na 443 (`farol-wss`): QUIC tunelado em WebSocket/TLS quando UDP esta bloqueado; E2E com UDP descartado e teste manual na porta 443 real (Windows)
-- [ ] Download HTTP(S) do pacote (hoje so `file://`/caminho local) e aplicacao/troca do binario com rollback local
-- [ ] Verificacao do certificado TLS do WSS/QUIC por CA ou pin (hoje `--insecure` em dev; servidor autenticado por HelloAck assinado + TOFU)
+- [x] Download HTTP(S) de manifesto (agente) e pacote (cliente/`farol-update`), mantendo `file://`; `http://` so com opt-in; CA fixa ou raizes do SO; limite de tamanho
+- [x] Aplicacao com backup, teste de saude e reversao automatica; `rollback` manual; anti-rollback persistente (`farol-update`) - validado no Windows
+- [x] TLS do WSS com certificado PEM real (`--wss-cert/--wss-key`) e verificacao por CA + nome no cliente/agente (`--wss-ca/--wss-name`)
+- [x] Porta 443 no Linux: guia `docs/operacao.md` e unidade `deploy/systemd/farol-server.service` (CAP_NET_BIND_SERVICE) - **nao validado em Linux**
+- [ ] Verificacao do certificado QUIC por CA ou pin (hoje `--insecure`; servidor autenticado por HelloAck assinado + TOFU)
+- [ ] Atualizacao automatica do agente em execucao (hoje `farol-update` e acionado pelo administrador)
 - [ ] Instaladores MSI e pacotes deb/rpm
 
 ## Fase 6 - Refinamento

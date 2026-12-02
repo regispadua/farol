@@ -47,6 +47,14 @@ atualizacao nem decifra sessoes passadas.
   vem do QUIC interno (HelloAck assinado + TOFU) e o conteudo da sessao continua
   cifrado ponta a ponta; o operador do WSS ve so datagramas QUIC cifrados.
 - Porta 443 no Linux exige `CAP_NET_BIND_SERVICE` (ou proxy reverso).
+- TLS do WSS pode ser verificado (`--wss-ca` + `--wss-name`) com certificado real no
+  servidor (`--wss-cert/--wss-key`); detalhes em `docs/operacao.md`.
+- Download de atualizacao: HTTPS por padrao (raizes do SO ou CA fixa), `http://` so com
+  opt-in, limite de tamanho; o SHA-256 assinado decide a integridade.
+- Aplicacao (`farol-update apply`): reverifica assinatura/hash, faz backup, testa o binario
+  novo e reverte sozinha se o teste falhar. O teste de saude executa o binario **ja
+  verificado**, so quando o administrador pede `apply`. A maior versao aplicada vira piso
+  persistente do anti-rollback; `rollback` local nao baixa esse piso.
 
 ## Acesso governado (Fase 4)
 
