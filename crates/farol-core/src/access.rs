@@ -357,6 +357,103 @@ impl SessionAccess {
     }
 }
 
+/// Politica de bloqueio temporario por dispositivo, valida entre sessoes e
+/// reinicios (impede contornar `max_auth_attempts` reconectando).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockoutPolicy {
+    /// Falhas acumuladas (em qualquer sessao) que disparam o bloqueio. 0 desliga.
+    pub threshold: u32,
+    /// Duracao do primeiro bloqueio (s); dobra a cada bloqueio seguinte.
+    pub base_secs: u64,
+    /// Teto da duracao do bloqueio (s).
+    pub max_secs: u64,
+    /// Sem falhas por este tempo (s), o historico do dispositivo zera.
+    pub decay_secs: u64,
+}
+
+impl Default for LockoutPolicy {
+    fn default() -> Self {
+        Self {
+            threshold: 5,
+            base_secs: 300,
+            max_secs: 3600,
+            decay_secs: 24 * 3600,
+        }
+    }
+}
+
+/// Historico de falhas de um dispositivo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    /// Falhas desde o ultimo bloqueio/sucesso.
+    pub failures: u32,
+    /// Bloqueios ja aplicados (base do backoff exponencial).
+    pub lockouts: u32,
+    /// Bloqueado ate este horario Unix (s); 0 = livre.
+    pub locked_until: u64,
+    /// Horario da ultima falha.
+    pub last_failure: u64,
+}
+
+/// Bloqueios por dispositivo, serializaveis para persistencia em disco.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLockouts {
+    /// Registro por ID de dispositivo (texto).
+    pub devices: std::collections::BTreeMap<String, DeviceRecord>,
+}
+
+impl DeviceLockouts {
+    /// `Some(ate)` se o dispositivo esta bloqueado agora.
+    pub fn locked_until(&self, device: &DeviceId, now: u64) -> Option<u64> {
+        self.devices
+            .get(&device.to_string())
+            .filter(|r| r.locked_until > now)
+            .map(|r| r.locked_until)
+    }
+
+    /// Registra uma falha. Devolve `Some(ate)` quando esta falha dispara um bloqueio.
+    pub fn record_failure(
+        &mut self,
+        policy: &LockoutPolicy,
+        device: &DeviceId,
+        now: u64,
+    ) -> Option<u64> {
+        if policy.threshold == 0 {
+            return None;
+        }
+        let rec = self.devices.entry(device.to_string()).or_default();
+        if rec.locked_until <= now
+            && rec.last_failure > 0
+            && now.saturating_sub(rec.last_failure) > policy.decay_secs
+        {
+            *rec = DeviceRecord::default();
+        }
+        rec.failures += 1;
+        rec.last_failure = now;
+        if rec.failures < policy.threshold {
+            return None;
+        }
+        let factor = 1u64 << rec.lockouts.min(20);
+        let duration = policy.base_secs.saturating_mul(factor).min(policy.max_secs);
+        rec.locked_until = now.saturating_add(duration);
+        rec.lockouts += 1;
+        rec.failures = 0;
+        Some(rec.locked_until)
+    }
+
+    /// Sucesso de autenticacao: zera o historico do dispositivo.
+    pub fn record_success(&mut self, device: &DeviceId) {
+        self.devices.remove(&device.to_string());
+    }
+
+    /// Remove registros livres e sem falhas recentes.
+    pub fn prune(&mut self, policy: &LockoutPolicy, now: u64) {
+        self.devices.retain(|_, r| {
+            r.locked_until > now || now.saturating_sub(r.last_failure) <= policy.decay_secs
+        });
+    }
+}
+
 /// Evento auditavel de conexao, autenticacao ou transferencia.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -407,6 +504,15 @@ pub enum AuditEvent {
         peer: String,
         /// Acao tentada.
         action: String,
+    },
+    /// Dispositivo bloqueado temporariamente por falhas repetidas.
+    DeviceLocked {
+        /// Dispositivo.
+        peer: String,
+        /// Bloqueado ate (Unix, s).
+        until: u64,
+        /// Bloqueios ja aplicados a este dispositivo.
+        lockouts: u32,
     },
     /// Arquivo recebido com SHA-256 conferido.
     FileReceived {
@@ -679,6 +785,74 @@ mod tests {
         assert!(s.authenticated);
         assert!(s.permits(Action::View));
         assert!(!s.permits(Action::Input));
+    }
+
+    #[test]
+    fn bloqueio_por_dispositivo_entre_sessoes_com_backoff() {
+        let policy = LockoutPolicy {
+            threshold: 3,
+            base_secs: 60,
+            max_secs: 200,
+            decay_secs: 1000,
+        };
+        let a = device();
+        let b = device();
+        let mut l = DeviceLockouts::default();
+        let t = 10_000;
+        // falhas em "sessoes" diferentes somam no mesmo dispositivo
+        assert_eq!(l.record_failure(&policy, &a, t), None);
+        assert_eq!(l.record_failure(&policy, &a, t + 1), None);
+        assert_eq!(l.locked_until(&a, t + 1), None);
+        assert_eq!(l.record_failure(&policy, &a, t + 2), Some(t + 2 + 60));
+        assert_eq!(l.locked_until(&a, t + 3), Some(t + 62));
+        assert_eq!(l.locked_until(&b, t + 3), None, "outro dispositivo livre");
+        // expira
+        assert_eq!(l.locked_until(&a, t + 62), None);
+        // segundo bloqueio dobra; terceiro bate no teto
+        for i in 0..2 {
+            assert_eq!(l.record_failure(&policy, &a, t + 100 + i), None);
+        }
+        assert_eq!(l.record_failure(&policy, &a, t + 102), Some(t + 102 + 120));
+        for i in 0..2 {
+            l.record_failure(&policy, &a, t + 300 + i);
+        }
+        assert_eq!(l.record_failure(&policy, &a, t + 302), Some(t + 302 + 200));
+
+        // sucesso zera o historico
+        l.record_success(&a);
+        assert_eq!(l.locked_until(&a, t + 303), None);
+        assert_eq!(l.record_failure(&policy, &a, t + 600), None);
+
+        // decaimento: falhas antigas nao contam
+        let mut d = DeviceLockouts::default();
+        d.record_failure(&policy, &b, t);
+        d.record_failure(&policy, &b, t + 1);
+        assert_eq!(
+            d.record_failure(&policy, &b, t + 5000),
+            None,
+            "historico expirou"
+        );
+
+        // persistencia (JSON) preserva o bloqueio
+        l.record_failure(&policy, &b, t);
+        l.record_failure(&policy, &b, t);
+        let until = l.record_failure(&policy, &b, t).unwrap();
+        let back: DeviceLockouts =
+            serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back.locked_until(&b, t + 1), Some(until));
+
+        // threshold 0 desliga
+        let off = LockoutPolicy {
+            threshold: 0,
+            ..policy
+        };
+        let mut z = DeviceLockouts::default();
+        for _ in 0..10 {
+            assert_eq!(z.record_failure(&off, &a, t), None);
+        }
+        // prune remove registros velhos e livres
+        l.prune(&policy, t + 100_000);
+        assert!(l.devices.is_empty());
     }
 
     #[test]

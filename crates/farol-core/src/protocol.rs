@@ -277,6 +277,8 @@ pub enum RejectReason {
     Version,
     /// Pedido expirou antes de resposta.
     Timeout,
+    /// Dispositivo bloqueado temporariamente por falhas de autenticacao (Fase 4).
+    Locked,
 }
 
 /// Codigos estaveis de erro de protocolo.

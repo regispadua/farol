@@ -112,6 +112,41 @@ struct Args {
     #[arg(long, default_value_t = farol_core::access::DEFAULT_MAX_AUTH_ATTEMPTS)]
     max_auth_attempts: u32,
 
+    /// Falhas de autenticacao do mesmo dispositivo (somando sessoes e
+    /// reinicios) que disparam bloqueio temporario. 0 desliga.
+    #[arg(long, default_value_t = 5)]
+    lockout_threshold: u32,
+
+    /// Duracao do primeiro bloqueio (s); dobra a cada novo bloqueio.
+    #[arg(long, default_value_t = 300)]
+    lockout_secs: u64,
+
+    /// Teto da duracao do bloqueio (s).
+    #[arg(long, default_value_t = 3600)]
+    lockout_max_secs: u64,
+
+    /// Cofre de credenciais: auto (DPAPI no Windows, Secret Service no Linux),
+    /// dpapi, secret-service ou file (sem cifra; apenas CI/headless).
+    /// Sem `--password-hash`/`--totp-secret`, as credenciais vem daqui.
+    #[arg(long, env = "FAROL_VAULT")]
+    vault: Option<String>,
+
+    /// Le a senha da entrada padrao, grava o hash Argon2id no cofre e sai.
+    #[arg(long)]
+    vault_set_password: bool,
+
+    /// Gera segredo TOTP, grava no cofre, mostra a URI otpauth uma vez e sai.
+    #[arg(long)]
+    vault_new_totp: bool,
+
+    /// Mostra quais credenciais existem no cofre (sem revelar valores) e sai.
+    #[arg(long)]
+    vault_status: bool,
+
+    /// Remove as credenciais do cofre e sai.
+    #[arg(long)]
+    vault_clear: bool,
+
     /// Arquivo da trilha de auditoria (JSON Lines encadeado por SHA-256).
     /// Padrao: `<data-dir>/audit.jsonl`.
     #[arg(long)]
@@ -161,6 +196,9 @@ async fn main() -> Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(identity_store::default_data_dir);
+    if args.vault_set_password || args.vault_new_totp || args.vault_status || args.vault_clear {
+        return vault_command(&args, &data_dir);
+    }
     let (identity, created) = identity_store::load_or_create(&data_dir)?;
     let identity = std::sync::Arc::new(identity);
     // Chave dedicada para quadro de avisos + update; separada da identidade do dispositivo.
@@ -290,18 +328,19 @@ fn build_access_ctx(args: &Args, data_dir: &Path) -> Result<access_ctx::AccessCt
                 .with_context(|| format!("--allow-device invalido: {raw}"))?,
         );
     }
-    if let Some(phc) = &args.password_hash
+    let (password_hash, totp_secret) = resolve_credentials(args, data_dir)?;
+    if let Some(phc) = &password_hash
         && !phc.starts_with("$argon2id$")
     {
-        bail!("--password-hash precisa ser um hash PHC argon2id");
+        bail!("hash de senha precisa ser PHC argon2id");
     }
-    if let Some(secret) = &args.totp_secret {
+    if let Some(secret) = &totp_secret {
         // valida formato cedo (erro claro na partida, nao na primeira sessao)
-        farol_core::access::totp_code(secret, 0).context("--totp-secret invalido")?;
+        farol_core::access::totp_code(secret, 0).context("segredo TOTP invalido")?;
     }
     let policy = farol_core::access::AccessPolicy {
-        password_hash: args.password_hash.clone(),
-        totp_secret: args.totp_secret.clone(),
+        password_hash,
+        totp_secret,
         allowed_devices,
         max_permissions: farol_core::protocol::Permissions::parse_list(&args.grant)
             .context("--grant invalido")?,
@@ -319,7 +358,94 @@ fn build_access_ctx(args: &Args, data_dir: &Path) -> Result<access_ctx::AccessCt
         policy.max_permissions
     );
     println!("Auditoria   : {}", audit_path.display());
-    access_ctx::AccessCtx::new(policy, &audit_path)
+    let lockout = farol_core::access::LockoutPolicy {
+        threshold: args.lockout_threshold,
+        base_secs: args.lockout_secs.max(1),
+        max_secs: args.lockout_max_secs.max(args.lockout_secs.max(1)),
+        ..farol_core::access::LockoutPolicy::default()
+    };
+    println!(
+        "Bloqueio    : {} falhas -> {}s (ate {}s)",
+        lockout.threshold, lockout.base_secs, lockout.max_secs
+    );
+    access_ctx::AccessCtx::new(policy, &audit_path)?
+        .with_lockouts(lockout, &data_dir.join("lockouts.json"))
+}
+
+fn vault_backend(args: &Args) -> Result<farol_vault::Backend> {
+    args.vault.as_deref().unwrap_or("auto").parse()
+}
+
+/// Credenciais de acesso: argumento/ambiente (dev, compativel) ou cofre do SO.
+fn resolve_credentials(args: &Args, data_dir: &Path) -> Result<(Option<String>, Option<String>)> {
+    if args.password_hash.is_some() || args.totp_secret.is_some() {
+        println!(
+            "Credenciais : argumento/ambiente (em producao use o cofre: --vault-set-password)"
+        );
+        return Ok((args.password_hash.clone(), args.totp_secret.clone()));
+    }
+    let store = match farol_vault::open(vault_backend(args)?, data_dir) {
+        Ok(store) => store,
+        // cofre pedido explicitamente: falha fechada
+        Err(err) if args.vault.is_some() => return Err(err.context("cofre de credenciais")),
+        Err(err) => {
+            println!("Credenciais : cofre nativo indisponivel ({err:#}); sem senha/TOTP");
+            return Ok((None, None));
+        }
+    };
+    let hash = farol_vault::get_text(store.as_ref(), farol_vault::PASSWORD_HASH)?;
+    let totp = farol_vault::get_text(store.as_ref(), farol_vault::TOTP_SECRET)?;
+    println!(
+        "Credenciais : cofre {} (senha={} totp={})",
+        store.backend(),
+        hash.is_some(),
+        totp.is_some()
+    );
+    Ok((
+        hash.map(|h| h.as_str().to_string()),
+        totp.map(|t| t.as_str().to_string()),
+    ))
+}
+
+/// `--vault-*`: administra o cofre e sai.
+fn vault_command(args: &Args, data_dir: &Path) -> Result<()> {
+    let store =
+        farol_vault::open(vault_backend(args)?, data_dir).context("cofre de credenciais")?;
+    if args.vault_clear {
+        let p = store.delete(farol_vault::PASSWORD_HASH)?;
+        let t = store.delete(farol_vault::TOTP_SECRET)?;
+        println!("cofre {}: removidos senha={p} totp={t}", store.backend());
+    }
+    if args.vault_set_password {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("falha ao ler senha da entrada padrao")?;
+        let password = line.trim_end_matches(['\r', '\n']);
+        if password.chars().count() < 8 {
+            bail!("senha muito curta (minimo 8 caracteres)");
+        }
+        let phc = farol_core::access::hash_password(password)?;
+        store.put(farol_vault::PASSWORD_HASH, phc.as_bytes())?;
+        println!("cofre {}: hash Argon2id da senha gravado", store.backend());
+    }
+    if args.vault_new_totp {
+        let secret = zeroize::Zeroizing::new(farol_core::access::new_totp_secret()?);
+        store.put(farol_vault::TOTP_SECRET, secret.as_bytes())?;
+        println!("cofre {}: segredo TOTP gravado", store.backend());
+        println!("cadastre AGORA no app autenticador (exibido uma unica vez):");
+        println!("segredo: {}", secret.as_str());
+        println!(
+            "uri    : {}",
+            farol_core::access::totp_uri(&secret, "agente")
+        );
+    }
+    if args.vault_status {
+        let p = store.get(farol_vault::PASSWORD_HASH)?.is_some();
+        let t = store.get(farol_vault::TOTP_SECRET)?.is_some();
+        println!("cofre {}: senha={p} totp={t}", store.backend());
+    }
+    Ok(())
 }
 
 fn init_tracing(level: &str) -> Result<()> {
@@ -531,17 +657,38 @@ async fn handle_access_auth(
     use farol_core::access::{AuditEvent, AuthOutcome};
     use farol_core::session_proto::SessionMessage;
     let now = access_ctx::now_secs();
-    let (outcome, peer, permissions) = {
+    let Some(peer_dev) = ctx.sessions.read().await.get(&session).map(|a| a.peer) else {
+        tracing::warn!(%session, "AccessAuth para sessao desconhecida");
+        return Ok(());
+    };
+    let peer = peer_dev.to_string();
+
+    // Bloqueio por dispositivo (persistente): vale antes de conferir senha/TOTP,
+    // inclusive para sessoes abertas antes do bloqueio.
+    if let Some(until) = ctx.device_locked(&peer_dev) {
+        return end_locked_session(
+            conn,
+            device,
+            session,
+            sessions,
+            ctx,
+            peer,
+            format!("dispositivo bloqueado temporariamente ate {until} (unix)"),
+        )
+        .await;
+    }
+
+    let (outcome, permissions) = {
         let mut guard = ctx.sessions.write().await;
         let Some(access) = guard.get_mut(&session) else {
-            tracing::warn!(%session, "AccessAuth para sessao desconhecida");
             return Ok(());
         };
         let outcome = access.authenticate(&ctx.policy, password, totp, now);
-        (outcome, access.peer.to_string(), access.permissions)
+        (outcome, access.permissions)
     };
     match outcome {
         AuthOutcome::Granted => {
+            ctx.record_auth_success(&peer_dev);
             println!("acesso concedido: sessao={session} permissoes={permissions:?}");
             ctx.audit(AuditEvent::AuthSucceeded {
                 session: session.to_string(),
@@ -562,6 +709,19 @@ async fn handle_access_auth(
             send_notice_and_update(conn, device, session, sessions, notice_identity).await
         }
         AuthOutcome::Denied { reason, remaining } => {
+            if let Some(until) = ctx.record_auth_failure(&peer_dev) {
+                println!("dispositivo bloqueado: {peer} ate {until}");
+                return end_locked_session(
+                    conn,
+                    device,
+                    session,
+                    sessions,
+                    ctx,
+                    peer,
+                    format!("{reason}; dispositivo bloqueado temporariamente ate {until} (unix)"),
+                )
+                .await;
+            }
             println!("autenticacao recusada: sessao={session} ({reason}); restam {remaining}");
             ctx.audit(AuditEvent::AuthFailed {
                 session: session.to_string(),
@@ -583,30 +743,52 @@ async fn handle_access_auth(
             .await
         }
         AuthOutcome::LockedOut => {
+            let reason = match ctx.record_auth_failure(&peer_dev) {
+                Some(until) => {
+                    println!("dispositivo bloqueado: {peer} ate {until}");
+                    format!(
+                        "tentativas esgotadas; sessao encerrada; dispositivo bloqueado temporariamente ate {until} (unix)"
+                    )
+                }
+                None => "tentativas esgotadas; sessao encerrada".to_string(),
+            };
             println!("autenticacao bloqueada: sessao={session} (tentativas esgotadas)");
-            ctx.audit(AuditEvent::AuthFailed {
-                session: session.to_string(),
-                peer,
-                reason: "tentativas esgotadas".into(),
-                locked_out: true,
-            });
-            send_to_session(
-                conn,
-                device,
-                session,
-                sessions,
-                &SessionMessage::AccessResult {
-                    granted: false,
-                    permissions: farol_core::protocol::Permissions::NONE,
-                    reason: "tentativas esgotadas; sessao encerrada".into(),
-                },
-            )
-            .await?;
-            sessions.write().await.remove(&session);
-            ctx.sessions.write().await.remove(&session);
-            Ok(())
+            end_locked_session(conn, device, session, sessions, ctx, peer, reason).await
         }
     }
+}
+
+/// Recusa a autenticacao, audita e descarta a sessao (cifra e estado).
+async fn end_locked_session(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    ctx: &access_ctx::AccessCtx,
+    peer: String,
+    reason: String,
+) -> Result<()> {
+    ctx.audit(farol_core::access::AuditEvent::AuthFailed {
+        session: session.to_string(),
+        peer,
+        reason: reason.clone(),
+        locked_out: true,
+    });
+    send_to_session(
+        conn,
+        device,
+        session,
+        sessions,
+        &farol_core::session_proto::SessionMessage::AccessResult {
+            granted: false,
+            permissions: farol_core::protocol::Permissions::NONE,
+            reason,
+        },
+    )
+    .await?;
+    sessions.write().await.remove(&session);
+    ctx.sessions.write().await.remove(&session);
+    Ok(())
 }
 
 /// Fase 4: so deixa passar mensagens de sessoes autenticadas e com permissao.
@@ -761,6 +943,11 @@ async fn handle_server_stream(
                 Some((
                     farol_core::protocol::RejectReason::Unauthorized,
                     "dispositivo fora da lista de permitidos",
+                ))
+            } else if ctx.device_locked(&from).is_some() {
+                Some((
+                    farol_core::protocol::RejectReason::Locked,
+                    "dispositivo bloqueado temporariamente apos falhas de autenticacao",
                 ))
             } else if !(accept_all || ctx.policy.requires_auth()) {
                 Some((

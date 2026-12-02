@@ -471,6 +471,20 @@ async fn send_session_message(
 
 async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
     let (connection, device, _server_key) = authenticate(args).await?;
+    let result = run_connect(args, target, &connection, device).await;
+    // Encerra o QUIC explicitamente (sucesso ou erro): o servidor libera a
+    // sessao na hora, sem esperar o timeout ocioso, e o host fica livre.
+    connection.close(0u32.into(), b"fim");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    result
+}
+
+async fn run_connect(
+    args: &Args,
+    target: DeviceId,
+    connection: &quinn::Connection,
+    device: DeviceId,
+) -> Result<()> {
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
     let eph = farol_core::crypto::session::EphemeralKeyPair::generate()?;
@@ -546,7 +560,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
             // Fase 4: autentica no host antes de qualquer outra mensagem.
             if args.password.is_some() || args.totp.is_some() {
                 send_session_message(
-                    &connection,
+                    connection,
                     device,
                     s,
                     &cipher,
@@ -557,7 +571,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                     },
                 )
                 .await?;
-                let permissions = wait_access_result(&connection, &cipher, s).await?;
+                let permissions = wait_access_result(connection, &cipher, s).await?;
                 println!("acesso concedido: permissoes={permissions:?}");
             }
 
@@ -708,7 +722,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
 
             if let Some(text) = &args.chat {
                 send_session_message(
-                    &connection,
+                    connection,
                     device,
                     s,
                     &cipher,
@@ -727,7 +741,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
 
             if let Some(text) = &args.clipboard {
                 send_session_message(
-                    &connection,
+                    connection,
                     device,
                     s,
                     &cipher,
@@ -752,7 +766,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(1);
                 send_session_message(
-                    &connection,
+                    connection,
                     device,
                     s,
                     &cipher,
@@ -765,7 +779,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                     },
                 )
                 .await?;
-                wait_file_ack(&connection, &cipher, s, transfer_id, 0).await?;
+                wait_file_ack(connection, &cipher, s, transfer_id, 0).await?;
                 let total = data
                     .len()
                     .div_ceil(farol_core::session_proto::CHUNK_DATA_MAX)
@@ -774,7 +788,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                     let start = index * farol_core::session_proto::CHUNK_DATA_MAX;
                     let end = (start + farol_core::session_proto::CHUNK_DATA_MAX).min(data.len());
                     send_session_message(
-                        &connection,
+                        connection,
                         device,
                         s,
                         &cipher,
@@ -786,7 +800,7 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                         },
                     )
                     .await?;
-                    wait_file_ack(&connection, &cipher, s, transfer_id, end as u64).await?;
+                    wait_file_ack(connection, &cipher, s, transfer_id, end as u64).await?;
                 }
                 // `FileAck` final + `FileReceiver::finish` no destino valida SHA-256 + `farol-downloads`.
                 println!(

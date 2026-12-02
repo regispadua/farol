@@ -104,10 +104,36 @@ farol-update rollback --state-dir /var/lib/farol/update   # acao local explicita
 - O agente aceita `--update-manifest https://...` (com `--update-ca`) e o cliente
   `--update-dir`/`--update-ca` para preparar pacotes recebidos na sessao.
 
-## 5. Estado de validacao
+## 5. Credenciais do agente no cofre do SO
+
+Em producao, senha e TOTP do acesso nao assistido ficam no cofre do sistema
+(DPAPI no Windows, Secret Service no Linux), nunca em argumento ou variavel:
+
+```sh
+# grava o hash Argon2id (senha lida da entrada padrao; minimo 8 caracteres)
+farol-agent --data-dir /var/lib/farol --vault-set-password
+# gera o segredo TOTP e mostra a URI otpauth uma unica vez
+farol-agent --data-dir /var/lib/farol --vault-new-totp
+# confere presenca (sem revelar valores)
+farol-agent --data-dir /var/lib/farol --vault-status
+# sobe o agente: credenciais lidas do cofre
+farol-agent --data-dir /var/lib/farol --allow-device <ID> --register --server <host:porta>
+```
+
+- O cofre DPAPI e do **usuario** que roda o agente: grave as credenciais com a
+  mesma conta do servico.
+- Secret Service exige sessao D-Bus com keyring desbloqueado; em servidor
+  headless/CI use `--vault file` (sem cifra, 0600) ciente do risco.
+- Bloqueio por dispositivo: `--lockout-threshold` (5), `--lockout-secs` (300),
+  `--lockout-max-secs` (3600); estado em `<data-dir>/lockouts.json`. Para liberar
+  um dispositivo antes do prazo, pare o agente e remova a entrada do arquivo.
+
+## 6. Estado de validacao
 
 | Item | Validado | Como |
 |---|---|---|
+| Cofre DPAPI (hash Argon2id + TOTP) e bloqueio persistente por dispositivo | sim (Windows) | unitarios + E2E `tests/fase4_cofre_bloqueio.rs` |
+| Cofre Secret Service (Linux) | **nao** (so compilado) | sem ambiente Linux nesta validacao |
 | Download HTTPS com CA fixa, CA errada recusada, limite, http opt-in | sim | testes unitarios e de integracao `farol-update` |
 | Manifesto (agente) e pacote (cliente) por HTTPS em sessao real | sim | E2E `tests/fase6_operacao.rs` |
 | apply/teste de saude/reversao automatica/rollback/piso persistente | sim (Windows) | `farol-update/tests/cli.rs` |

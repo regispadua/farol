@@ -7,6 +7,7 @@ members = [
     "crates/farol-client",
     "crates/farol-wss",
     "crates/farol-update",
+    "crates/farol-vault",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ sha1 = "0.10"
 subtle = "2"
 farol-wss = { path = "crates/farol-wss", version = "0.1.0" }
 farol-update = { path = "crates/farol-update", version = "0.1.0" }
+farol-vault = { path = "crates/farol-vault", version = "0.1.0" }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "_ring"] }
 rustls-native-certs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

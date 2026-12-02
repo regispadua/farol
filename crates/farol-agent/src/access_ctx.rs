@@ -5,8 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use farol_core::access::{AccessPolicy, Action, AuditChain, AuditEvent, SessionAccess};
-use farol_core::ids::SessionId;
+use farol_core::access::{
+    AccessPolicy, Action, AuditChain, AuditEvent, DeviceLockouts, LockoutPolicy, SessionAccess,
+};
+use farol_core::ids::{DeviceId, SessionId};
 use farol_core::session_proto::SessionMessage;
 
 /// Estado de acesso compartilhado entre os streams do agente.
@@ -16,6 +18,15 @@ pub struct AccessCtx {
     /// Estado de autenticacao/permissoes por sessao.
     pub sessions: tokio::sync::RwLock<HashMap<SessionId, SessionAccess>>,
     audit: std::sync::Mutex<AuditLog>,
+    /// Bloqueio temporario por dispositivo (entre sessoes e reinicios).
+    pub lockout_policy: LockoutPolicy,
+    lockouts: std::sync::Mutex<Lockouts>,
+}
+
+struct Lockouts {
+    /// `None` = so em memoria (testes).
+    path: Option<PathBuf>,
+    state: DeviceLockouts,
 }
 
 struct AuditLog {
@@ -56,7 +67,76 @@ impl AccessCtx {
                 path: audit_path.to_path_buf(),
                 chain,
             }),
+            lockout_policy: LockoutPolicy::default(),
+            lockouts: std::sync::Mutex::new(Lockouts {
+                path: None,
+                state: DeviceLockouts::default(),
+            }),
         })
+    }
+
+    /// Ativa o bloqueio por dispositivo persistido em `path` (JSON).
+    /// Recusa iniciar se o arquivo existir e estiver corrompido.
+    pub fn with_lockouts(mut self, policy: LockoutPolicy, path: &Path) -> Result<Self> {
+        let state = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("{} invalido ou adulterado", path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => DeviceLockouts::default(),
+            Err(err) => {
+                return Err(err).with_context(|| format!("falha ao ler {}", path.display()));
+            }
+        };
+        self.lockout_policy = policy;
+        self.lockouts = std::sync::Mutex::new(Lockouts {
+            path: Some(path.to_path_buf()),
+            state,
+        });
+        Ok(self)
+    }
+
+    /// `Some(ate)` se o dispositivo esta bloqueado agora.
+    pub fn device_locked(&self, device: &DeviceId) -> Option<u64> {
+        let guard = self.lockouts.lock().ok()?;
+        guard.state.locked_until(device, now_secs())
+    }
+
+    /// Registra falha de autenticacao do dispositivo; persiste e audita o
+    /// bloqueio quando ele e disparado. Devolve `Some(ate)` nesse caso.
+    pub fn record_auth_failure(&self, device: &DeviceId) -> Option<u64> {
+        let now = now_secs();
+        let (until, lockouts) = {
+            let Ok(mut guard) = self.lockouts.lock() else {
+                tracing::error!("bloqueios: mutex envenenado");
+                return None;
+            };
+            let policy = self.lockout_policy;
+            guard.state.prune(&policy, now);
+            let until = guard.state.record_failure(&policy, device, now);
+            let lockouts = guard
+                .state
+                .devices
+                .get(&device.to_string())
+                .map(|r| r.lockouts)
+                .unwrap_or(0);
+            persist_lockouts(&guard);
+            (until, lockouts)
+        };
+        if let Some(until) = until {
+            self.audit(AuditEvent::DeviceLocked {
+                peer: device.to_string(),
+                until,
+                lockouts,
+            });
+        }
+        until
+    }
+
+    /// Sucesso de autenticacao: zera o historico do dispositivo.
+    pub fn record_auth_success(&self, device: &DeviceId) {
+        if let Ok(mut guard) = self.lockouts.lock() {
+            guard.state.record_success(device);
+            persist_lockouts(&guard);
+        }
     }
 
     /// Registra um evento encadeado na trilha (JSON Lines, append-only).
@@ -87,6 +167,22 @@ impl AccessCtx {
         if let Err(err) = result {
             tracing::error!(%err, path = %log.path.display(), "auditoria: falha ao gravar");
         }
+    }
+}
+
+fn persist_lockouts(l: &Lockouts) {
+    let Some(path) = &l.path else {
+        return;
+    };
+    let result = serde_json::to_vec_pretty(&l.state)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            let tmp = path.with_extension("part");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, path)
+        });
+    if let Err(err) = result {
+        tracing::error!(%err, path = %path.display(), "bloqueios: falha ao gravar");
     }
 }
 
@@ -142,6 +238,53 @@ mod tests {
         // adulteracao impede retomar
         std::fs::write(&path, text.replace("files", "chat")).unwrap();
         assert!(AccessCtx::new(AccessPolicy::default(), &path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bloqueio_persiste_entre_reinicios() {
+        let dir = std::env::temp_dir().join(format!("farol-lock-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("lockouts.json");
+        let policy = LockoutPolicy {
+            threshold: 2,
+            base_secs: 600,
+            max_secs: 600,
+            decay_secs: 3600,
+        };
+        let dev = farol_core::crypto::Identity::generate()
+            .public_key()
+            .device_id();
+        let ctx = AccessCtx::new(AccessPolicy::default(), &dir.join("audit.jsonl"))
+            .unwrap()
+            .with_lockouts(policy, &lock_path)
+            .unwrap();
+        assert!(ctx.record_auth_failure(&dev).is_none());
+        assert!(ctx.record_auth_failure(&dev).is_some());
+        assert!(ctx.device_locked(&dev).is_some());
+        drop(ctx);
+
+        // "reinicio": novo contexto le o mesmo arquivo
+        let ctx = AccessCtx::new(AccessPolicy::default(), &dir.join("audit.jsonl"))
+            .unwrap()
+            .with_lockouts(policy, &lock_path)
+            .unwrap();
+        assert!(
+            ctx.device_locked(&dev).is_some(),
+            "bloqueio sobrevive ao reinicio"
+        );
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("device_locked"), "{audit}");
+
+        // arquivo corrompido: recusa iniciar
+        std::fs::write(&lock_path, b"{nao e json").unwrap();
+        assert!(
+            AccessCtx::new(AccessPolicy::default(), &dir.join("audit.jsonl"))
+                .unwrap()
+                .with_lockouts(policy, &lock_path)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

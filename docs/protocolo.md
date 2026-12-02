@@ -127,6 +127,11 @@ entre tipos de mensagem.
   `permission_denied { action }` (`view`, `input`, `clipboard`, `files`, `chat`).
 - Apos `max_auth_attempts` falhas, `access_result` com `granted = false` e o
   host descarta a cifra da sessao.
+- Bloqueio por dispositivo (persistente entre sessoes): com o dispositivo
+  bloqueado, o host responde `connect_reject { reason: locked }` no passo 3; se a
+  sessao ja estava aberta, o `access_auth` recebe `access_result` negado e a
+  sessao e descartada. Clientes antigos que nao conhecem `locked` apenas falham
+  ao decodificar a recusa (a conexao nao e aceita de qualquer forma).
 
 ### Avisos e atualizacao (Fase 5, implementado e testado)
 

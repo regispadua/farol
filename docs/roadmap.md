@@ -42,9 +42,16 @@
 - [x] Lista de dispositivos permitidos (`--allow-device`, recusa `Unauthorized`)
 - [x] Auditoria de conexoes, autenticacao, negacoes e arquivos recebidos (JSON Lines encadeado por SHA-256; agente recusa iniciar com trilha adulterada)
 - [x] Validado: testes unitarios em `farol-core`/`farol-agent` e E2E `tests/fase4.rs`
-- [ ] Selar hash/segredo TOTP no SO (DPAPI / Secret Service); hoje vem de argumento/variavel de ambiente
+- [x] Cofre de credenciais (`farol-vault`): hash Argon2id e segredo TOTP lidos do cofre do SO,
+  sem argumento/variavel em producao (`--vault-set-password`, `--vault-new-totp`,
+  `--vault-status`, `--vault-clear`); DPAPI no Windows **validado** (unitario + E2E
+  `tests/fase4_cofre_bloqueio.rs`); fallback `--vault file` para CI/headless validado
+- [ ] Secret Service no Linux: implementado e **so compilado** (`--target x86_64-unknown-linux-gnu`);
+  execucao real com GNOME Keyring/KWallet ainda nao validada
+- [x] Bloqueio temporario por dispositivo entre sessoes e reinicios (`lockouts.json`,
+  `--lockout-threshold` 5, `--lockout-secs` 300 dobrando ate `--lockout-max-secs` 3600;
+  `ConnectReject Locked`); reconectar nao zera o contador. Validado em E2E no Windows
 - [ ] Prompt de aceite na tela do host (GUI) e politicas por dispositivo
-- [ ] Rate limit/bloqueio por dispositivo entre sessoes (hoje o bloqueio e por sessao)
 
 ## Fase 5 - Operacao
 

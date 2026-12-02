@@ -24,13 +24,29 @@ atualizacao nem decifra sessoes passadas.
 
 ## Armazenamento local
 
-- Semente Ed25519: `identity.key`, 32 bytes, permissao `0600` no Unix.
-- Windows: DPAPI (pendente).
+- Semente Ed25519: `identity.key`, 32 bytes, permissao `0600` no Unix (selar no cofre do SO
+  ainda e pendente).
 - Senha de acesso nao assistido: Argon2id (m=19 MiB, t=2, p=1) com sal aleatorio de 16 bytes,
   formato PHC; so `argon2id` e aceito. **Implementado e testado.**
 - Segredo TOTP (RFC 6238): comparacao em tempo constante, tolerancia de +-1 janela.
-  **Implementado e testado.** Hoje o hash e o segredo chegam ao agente por argumento ou
-  variavel de ambiente (`FAROL_PASSWORD_HASH`, `FAROL_TOTP_SECRET`); selar no SO e pendente.
+  **Implementado e testado.**
+- Cofre de credenciais (`farol-vault`): o hash Argon2id e o segredo TOTP do agente ficam no
+  cofre do SO, nao em argumento/variavel de ambiente:
+  - Windows: DPAPI (`CryptProtectData`, escopo do usuario do agente, sem UI) com entropia
+    adicional por nome; blob em `<data-dir>/vault/<nome>.dpapi`. Blob adulterado, trocado
+    de nome ou de outro usuario e recusado. **Implementado e testado (unitario + E2E).**
+  - Linux: Secret Service (GNOME Keyring/KWallet via D-Bus, transporte cifrado DH), itens
+    com `application=farol`, `instance=<id do data-dir>`. **Implementado; so compilado,
+    sem validacao em execucao.**
+  - `--vault file`: fallback **sem cifra** (arquivo 0600) para CI/headless, so quando pedido
+    explicitamente; o modo `auto` nunca cai para ele.
+  - Cofre pedido com `--vault` e indisponivel: o agente falha fechado. Sem `--vault`, cofre
+    nativo indisponivel gera aviso e o agente segue sem senha/TOTP (exige `--accept-all`).
+  - Administracao: `--vault-set-password` (senha lida da entrada padrao, minimo 8
+    caracteres), `--vault-new-totp` (segredo exibido uma unica vez), `--vault-status` (so
+    presenca, nunca valores), `--vault-clear`. Copias em memoria sao zeradas (`zeroize`).
+  - `--password-hash`/`--totp-secret` (e `FAROL_PASSWORD_HASH`/`FAROL_TOTP_SECRET`) seguem
+    aceitos para desenvolvimento e tem precedencia; o agente avisa para usar o cofre.
 - Credenciais do controlador (`AccessAuth`) viajam so dentro do tunel E2E; o servidor de
   sinalizacao nunca ve senha nem codigo. Antes de autenticar, toda mensagem da sessao e
   descartada e auditada.
@@ -62,6 +78,17 @@ atualizacao nem decifra sessoes passadas.
 - Permissoes efetivas = pedido do controlador ∩ teto do host (`--grant`); acao fora do teto
   gera `PermissionDenied` e registro de auditoria.
 - Bloqueio da sessao apos `--max-auth-attempts` falhas (padrao 3).
+- Bloqueio temporario por dispositivo entre sessoes: cada falha de autenticacao (senha/TOTP)
+  soma no contador do dispositivo, persistido em `<data-dir>/lockouts.json` (gravacao
+  atomica). Ao atingir `--lockout-threshold` (padrao 5; 0 desliga) o dispositivo fica
+  bloqueado por `--lockout-secs` (300 s), dobrando a cada novo bloqueio ate
+  `--lockout-max-secs` (3600 s); falhas antigas expiram apos 24 h. Reconectar ou reiniciar o
+  agente nao zera o contador. Dispositivo bloqueado recebe `ConnectReject Locked` (auditado)
+  e uma sessao aberta antes do bloqueio e encerrada no `AccessAuth`. Sucesso zera o
+  registro do dispositivo. Evento `device_locked` vai para a auditoria. O agente recusa
+  iniciar com `lockouts.json` corrompido. **Implementado e testado (unitario + E2E).**
+- Limite: o bloqueio e por ID de dispositivo; um atacante que gera identidades novas so e
+  contido pela allowlist (`--allow-device`), que deve ser usada em acesso nao assistido.
 - Auditoria em `<data-dir>/audit.jsonl` (ou `--audit-log`): JSON Lines, cada registro encadeado
   ao anterior por SHA-256; edicao, remocao ou reordenacao e detectada e o agente nao inicia
   com trilha adulterada. Senhas e codigos nunca sao gravados.
