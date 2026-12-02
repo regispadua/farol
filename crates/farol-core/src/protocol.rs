@@ -109,6 +109,12 @@ pub enum Message {
         session: SessionId,
         /// O que o controlador quer poder fazer.
         permissions: Permissions,
+        /// Chave publica efemera X25519 do controlador.
+        #[serde(default)]
+        ephemeral_key: [u8; 32],
+        /// Candidatos de endereco UDP do controlador para tentativa direta.
+        #[serde(default)]
+        candidates: Vec<String>,
     },
     /// Servidor avisa ao host que ha um pedido de conexao.
     ConnectOffer {
@@ -120,11 +126,20 @@ pub enum Message {
         from_key: PublicKey,
         /// Permissoes pedidas.
         permissions: Permissions,
+        /// Chave publica efemera X25519 de quem pediu.
+        #[serde(default)]
+        ephemeral_key: [u8; 32],
     },
     /// Host aceita a sessao.
     ConnectAccept {
         /// Sessao aceita.
         session: SessionId,
+        /// Chave publica efemera X25519 do host.
+        #[serde(default)]
+        ephemeral_key: [u8; 32],
+        /// Candidatos de endereco UDP do host para tentativa direta.
+        #[serde(default)]
+        candidates: Vec<String>,
     },
     /// Host recusa a sessao.
     ConnectReject {
@@ -145,6 +160,12 @@ pub enum Message {
         role: SessionRole,
         /// Endereco de relay a usar quando nao houver caminho direto.
         relay: Option<String>,
+        /// Chave publica efemera X25519 do par remoto.
+        #[serde(default)]
+        peer_ephemeral_key: [u8; 32],
+        /// Candidatos de endereco UDP do par remoto para tentativa direta.
+        #[serde(default)]
+        peer_candidates: Vec<String>,
     },
     /// Frame repassado pelo relay. O servidor nao decifra `payload`.
     Relay {
@@ -361,6 +382,8 @@ mod tests {
             target: DeviceId::random(),
             session: uuid::Uuid::new_v4(),
             permissions: Permissions::VIEW_ONLY,
+            ephemeral_key: [1u8; 32],
+            candidates: vec!["127.0.0.1:50000".into()],
         };
         let envelope = Envelope::new(message.clone());
         let bytes = envelope.encode().expect("codifica");
@@ -447,6 +470,7 @@ mod tests {
             from: from.public_key().device_id(),
             from_key: from.public_key(),
             permissions: Permissions::FULL,
+            ephemeral_key: [2u8; 32],
         });
         let decoded = Envelope::decode(&offer.encode().expect("codifica")).expect("decodifica");
         assert_eq!(offer.message, decoded.message);
@@ -457,6 +481,8 @@ mod tests {
             peer_key: peer.public_key(),
             role: SessionRole::Controller,
             relay: Some("127.0.0.1:47800".into()),
+            peer_ephemeral_key: [3u8; 32],
+            peer_candidates: vec!["127.0.0.1:50001".into()],
         });
         let decoded = Envelope::decode(&ready.encode().expect("codifica")).expect("decodifica");
         assert_eq!(ready.message, decoded.message);

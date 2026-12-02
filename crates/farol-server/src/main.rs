@@ -153,6 +153,13 @@ async fn handle_connection(state: Arc<ServerState>, connection: quinn::Connectio
     }
     .await;
 
+    if let Some(device) = state.registry.device_by_connection(stable_id).await {
+        state
+            .sessions
+            .write()
+            .await
+            .retain(|_, s| s.controller != device && s.host != device);
+    }
     state.registry.remove_connection(stable_id).await;
     tracing::info!(%remote, "conexao removida do registro");
     result
@@ -183,8 +190,20 @@ async fn handle_bi(
             target,
             session,
             permissions,
+            ephemeral_key,
+            candidates,
         } => {
-            handle_connect(state, connection, send, target, session, permissions).await?;
+            handle_connect(
+                state,
+                connection,
+                send,
+                target,
+                session,
+                permissions,
+                ephemeral_key,
+                candidates,
+            )
+            .await?;
         }
         Message::Relay {
             session,
@@ -312,6 +331,7 @@ async fn handle_hello(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connect(
     state: Arc<ServerState>,
     connection: quinn::Connection,
@@ -319,6 +339,8 @@ async fn handle_connect(
     target: DeviceId,
     session: SessionId,
     permissions: Permissions,
+    controller_ephemeral_key: [u8; 32],
+    mut controller_candidates: Vec<String>,
 ) -> Result<()> {
     let stable_id = connection.stable_id();
     let Some(controller) = state.registry.device_by_connection(stable_id).await else {
@@ -373,6 +395,7 @@ async fn handle_connect(
         from: controller,
         from_key: controller_reg.public_key,
         permissions,
+        ephemeral_key: controller_ephemeral_key,
     });
     if let Err(err) = write_envelope(&mut host_send, &offer).await {
         write_error(
@@ -407,7 +430,19 @@ async fn handle_connect(
     };
 
     match response.message {
-        Message::ConnectAccept { session: s } if s == session => {
+        Message::ConnectAccept {
+            session: s,
+            ephemeral_key: host_ephemeral_key,
+            candidates: mut host_candidates,
+        } if s == session => {
+            let ctrl_obs = controller_reg.connection.remote_address().to_string();
+            if !controller_candidates.contains(&ctrl_obs) {
+                controller_candidates.push(ctrl_obs);
+            }
+            let host_obs = host_reg.connection.remote_address().to_string();
+            if !host_candidates.contains(&host_obs) {
+                host_candidates.push(host_obs);
+            }
             state.sessions.write().await.insert(
                 session,
                 Session {
@@ -422,6 +457,8 @@ async fn handle_connect(
                 peer_key: host_reg.public_key,
                 role: SessionRole::Controller,
                 relay: None,
+                peer_ephemeral_key: host_ephemeral_key,
+                peer_candidates: host_candidates,
             });
             write_envelope(send, &ready_to_controller).await?;
 
@@ -431,6 +468,8 @@ async fn handle_connect(
                 peer_key: controller_reg.public_key,
                 role: SessionRole::Host,
                 relay: None,
+                peer_ephemeral_key: controller_ephemeral_key,
+                peer_candidates: controller_candidates,
             });
             write_envelope(&mut host_send, &ready_to_host).await?;
             host_send.finish().ok();

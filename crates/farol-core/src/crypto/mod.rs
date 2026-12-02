@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::ids::DeviceId;
 
+pub mod session;
+
 /// Assinatura Ed25519, reexportada para uso pelos componentes.
 pub use ed25519_dalek::Signature;
 

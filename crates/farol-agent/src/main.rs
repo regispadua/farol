@@ -181,6 +181,14 @@ async fn listen_loop(
     device: farol_core::ids::DeviceId,
     accept_all: bool,
 ) -> Result<()> {
+    let sessions: std::sync::Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<
+                farol_core::ids::SessionId,
+                farol_core::crypto::session::SessionCipher,
+            >,
+        >,
+    > = Default::default();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -195,8 +203,9 @@ async fn listen_loop(
                     Err(err) => return Err(err.into()),
                 };
                 let conn = connection.clone();
+                let sessions = sessions.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_stream(&conn, device, &mut send, &mut recv, accept_all).await {
+                    if let Err(err) = handle_server_stream(&conn, device, &sessions, &mut send, &mut recv, accept_all).await {
                         tracing::debug!(%err, "stream do servidor encerrado");
                     }
                 });
@@ -208,6 +217,12 @@ async fn listen_loop(
 async fn handle_server_stream(
     conn: &quinn::Connection,
     device: farol_core::ids::DeviceId,
+    sessions: &tokio::sync::RwLock<
+        std::collections::HashMap<
+            farol_core::ids::SessionId,
+            farol_core::crypto::session::SessionCipher,
+        >,
+    >,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     accept_all: bool,
@@ -220,15 +235,31 @@ async fn handle_server_stream(
             from,
             from_key,
             permissions,
+            ephemeral_key: peer_eph,
         } => {
             tracing::info!(%session, %from, ?permissions, "oferta de conexao recebida");
             println!(
                 "oferta: sessao={session} de={from} chave={}",
                 from_key.fingerprint()
             );
-            let response = if accept_all {
+            let eph = if accept_all {
+                Some(farol_core::crypto::session::EphemeralKeyPair::generate()?)
+            } else {
+                None
+            };
+            let p2p_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
+            let candidates = p2p_sock
+                .as_ref()
+                .and_then(|s| s.local_addr().ok())
+                .map(|a| vec![a.to_string()])
+                .unwrap_or_default();
+            let response = if let Some(ref eph) = eph {
                 println!("aceitando sessao {session}");
-                Envelope::new(Message::ConnectAccept { session })
+                Envelope::new(Message::ConnectAccept {
+                    session,
+                    ephemeral_key: eph.public_bytes(),
+                    candidates,
+                })
             } else {
                 println!("recusando sessao {session} (use --accept-all para aceitar)");
                 Envelope::new(Message::ConnectReject {
@@ -237,16 +268,43 @@ async fn handle_server_stream(
                 })
             };
             write_envelope(send, &response).await?;
-            if accept_all {
+            if let Some(eph) = eph {
                 let ready = read_envelope(recv).await?;
                 ready.validate()?;
                 if let Message::SessionReady {
                     session,
                     peer,
                     role,
+                    peer_ephemeral_key,
                     ..
                 } = ready.message
                 {
+                    let key_to_use = if peer_ephemeral_key != [0u8; 32] {
+                        peer_ephemeral_key
+                    } else {
+                        peer_eph
+                    };
+                    let cipher = eph.derive_cipher(&key_to_use, &session, false);
+                    if let Some(sock) = p2p_sock {
+                        let probe_cipher = eph.derive_cipher(&key_to_use, &session, false);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 512];
+                            let deadline =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                            while let Ok(Ok((n, addr))) =
+                                tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+                            {
+                                if let Ok(pt) = probe_cipher.decrypt(0, &buf[..n])
+                                    && pt == b"farol-p2p-probe"
+                                    && let Ok(ack) = probe_cipher.encrypt(0, b"farol-p2p-ack")
+                                {
+                                    let _ = sock.send_to(&ack, addr).await;
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    sessions.write().await.insert(session, cipher);
                     println!("sessao pronta: {session} peer={peer} papel={role:?}");
                 }
             }
@@ -257,14 +315,29 @@ async fn handle_server_stream(
             seq,
             payload,
         } => {
-            let text = String::from_utf8_lossy(&payload);
+            let pt = {
+                let guard = sessions.read().await;
+                let Some(cipher) = guard.get(&session) else {
+                    tracing::warn!(%session, "relay para sessao sem cifra");
+                    return Ok(());
+                };
+                cipher.decrypt(seq, &payload)?
+            };
+            let text = String::from_utf8_lossy(&pt);
             println!("relay recebido: session={session} from={from} seq={seq} payload={text}");
             if !text.starts_with("echo:") {
+                let reply_ct = {
+                    let guard = sessions.read().await;
+                    let Some(cipher) = guard.get(&session) else {
+                        return Ok(());
+                    };
+                    cipher.encrypt(seq + 1, format!("echo:{text}").as_bytes())?
+                };
                 let echo = Envelope::new(Message::Relay {
                     session,
                     from: device,
                     seq: seq + 1,
-                    payload: format!("echo:{text}").into_bytes(),
+                    payload: reply_ct,
                 });
                 if let Ok((mut s, mut r)) = conn.open_bi().await {
                     let _ = write_envelope(&mut s, &echo).await;

@@ -204,10 +204,19 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
     let (connection, device, _server_key) = authenticate(args).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
+    let eph = farol_core::crypto::session::EphemeralKeyPair::generate()?;
+    let p2p_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
+    let candidates = p2p_sock
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| vec![a.to_string()])
+        .unwrap_or_default();
     let msg = Envelope::new(Message::Connect {
         target,
         session,
         permissions: farol_core::protocol::Permissions::VIEW_ONLY,
+        ephemeral_key: eph.public_bytes(),
+        candidates,
     });
     write_envelope(&mut send, &msg).await?;
     send.finish()?;
@@ -220,19 +229,50 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
             peer,
             peer_key,
             role,
+            peer_ephemeral_key,
+            peer_candidates,
             ..
         } if s == session => {
+            let cipher = eph.derive_cipher(&peer_ephemeral_key, &s, true);
+            let mut direct_addr = None;
+            if let Some(ref sock) = p2p_sock
+                && !peer_candidates.is_empty()
+                && let Ok(probe) = cipher.encrypt(0, b"farol-p2p-probe")
+            {
+                for cand in &peer_candidates {
+                    if let Ok(addr) = cand.parse::<SocketAddr>() {
+                        let _ = sock.send_to(&probe, addr).await;
+                    }
+                }
+                let mut buf = [0u8; 512];
+                if let Ok(Ok((n, from_addr))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    sock.recv_from(&mut buf),
+                )
+                .await
+                    && let Ok(pt) = cipher.decrypt(0, &buf[..n])
+                    && pt == b"farol-p2p-ack"
+                {
+                    direct_addr = Some(from_addr);
+                }
+            }
             println!("sessao pronta: {s}");
             println!("peer: {peer}");
             println!("peer_key: {}", peer_key.fingerprint());
             println!("papel: {role:?}");
+            if let Some(addr) = direct_addr {
+                println!("caminho: direto ({addr})");
+            } else {
+                println!("caminho: relay");
+            }
 
             if let Some(text) = &args.send {
+                let ct = cipher.encrypt(1, text.as_bytes())?;
                 let relay = Envelope::new(Message::Relay {
                     session: s,
                     from: device,
                     seq: 1,
-                    payload: text.as_bytes().to_vec(),
+                    payload: ct,
                 });
                 let (mut rs, mut rr) = connection.open_bi().await?;
                 write_envelope(&mut rs, &relay).await?;
@@ -251,8 +291,12 @@ async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
                     match tokio::time::timeout(remaining, connection.accept_bi()).await {
                         Ok(Ok((mut s2, mut r2))) => {
                             let env = read_envelope(&mut r2).await?;
-                            if let Message::Relay { payload, from, .. } = env.message {
-                                let text = String::from_utf8_lossy(&payload);
+                            if let Message::Relay {
+                                seq, payload, from, ..
+                            } = env.message
+                            {
+                                let pt = cipher.decrypt(seq, &payload)?;
+                                let text = String::from_utf8_lossy(&pt);
                                 println!("relay recebido: from={from} payload={text}");
                                 s2.finish().ok();
                                 break;
