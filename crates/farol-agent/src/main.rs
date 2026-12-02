@@ -1,6 +1,8 @@
 //! Agente residente do Farol.
 
 mod identity_store;
+#[allow(dead_code)]
+mod media;
 mod quic;
 
 use std::net::SocketAddr;
