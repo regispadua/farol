@@ -183,6 +183,23 @@ entre tipos de mensagem.
 7. Sem resposta em `--p2p-timeout-ms` (padrao 2000), ou com `--no-p2p`, ou com a
    sinalizacao via WSS (UDP bloqueado), a sessao segue pelo relay.
 
+## 5d. Video (Fase 8, implementado e testado no Windows)
+
+Mensagens de sessao (dentro do tunel E2E, como todas as outras):
+
+| `type` | Direcao | Campos | Uso |
+|---|---|---|---|
+| `quality_config` | controlador -> host | `max_fps`, `bitrate_kbps`, `codec` (`h264`, `raw_bgra`, `vp9`), `frames` | pede video; `frames` ausente = 1 (clientes antigos); 0 = continuo por ate 60 s, renovado por novo `quality_config` |
+| `media_info` | host -> controlador | `capture`, `capture_notes[]`, `encoder`, `codec`, `fallback?` | o que foi aberto de fato e por que o codec difere do pedido |
+| `video_chunk` | host -> controlador | `frame_id`, `width`, `height`, `codec`, `keyframe`, `index`, `total`, `total_len`, `sha256`, `data` (<= 4 KiB) | fragmento de um quadro |
+
+- H.264: Annex B (OpenH264), I420 BT.601 faixa limitada, dimensoes pares. O primeiro
+  quadro de cada pipeline e IDR; o receptor descarta P ate o primeiro IDR.
+- `raw_bgra`: `width * height * 4` bytes; o receptor recusa tamanho diferente.
+- `vp9` e reservado: o host atual responde com H.264 (ou bruto) e explica em `fallback`.
+  O rotulo `codec` de cada fragmento e sempre o do bitstream real.
+- Um stream QUIC por fragmento; os fragmentos de um quadro em paralelo, quadros em ordem.
+
 ## 6. Keepalive e expiracao
 
 - Registro sem atividade expira (padrao sugerido: 45s).
@@ -205,7 +222,8 @@ entre tipos de mensagem.
 
 ## 9. Pendencias
 
-- Formato binario de midia.
+- Formato binario de midia (hoje `video_chunk` em JSON dentro do `relay`; funcional, com
+  expansao de varias vezes sobre o bitstream).
 - Hole punching: entregue (secao 5c); falta validar NAT real e IPv6.
 - Formato do `payload` criptografado do relay (nonce, contador, AEAD).
 - Troca de chaves hibrida X25519 + ML-KEM-768: entregue no protocolo

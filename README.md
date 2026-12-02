@@ -10,10 +10,10 @@ O Farol e uma alternativa propria a RustDesk, AnyDesk e TeamViewer: voce roda o
 servidor, os clientes falam direto entre si quando a rede permite, e nada passa
 por infraestrutura de terceiros. Todo o codigo e MIT.
 
-> **Status:** alfa inicial. Fase 0 e 1 entregues (estrutura, identidade,
-> protocolo e handshake com chave hibrida; relay com teste E2E de controle).
-> Fase 3 entregue parcialmente: transferencia de arquivo validada com teste
-> E2E. Ainda **nao** ha captura de tela real nem interface.
+> **Status:** alfa inicial. Fases 0 e 1 entregues (identidade, handshake com chave
+> hibrida, relay, TLS verificado e hole punching em loopback). Fase 2 em andamento:
+> captura de tela real no Windows (DXGI/GDI) com H.264 (OpenH264) dentro da sessao
+> cifrada; captura Linux so compilada. Ainda **nao** ha interface grafica.
 
 ## Recursos planejados
 
@@ -43,6 +43,8 @@ flowchart LR
 | [`farol-server`](crates/farol-server) | Sinalizacao (rendezvous), relay, API, quadro de avisos, atualizacoes. |
 | [`farol-agent`](crates/farol-agent) | Servico residente no host: captura de tela, entrada, arquivos. |
 | [`farol-client`](crates/farol-client) | Interface do controlador. |
+| [`farol-capture`](crates/farol-capture) | Captura de tela: DXGI/GDI (Windows), wlr-screencopy/X11 (Linux), sintetica. |
+| [`farol-codec`](crates/farol-codec) | H.264 via OpenH264 (BSD-2-Clause) e BGRA bruto de fallback. |
 
 Detalhes em [docs/arquitetura.md](docs/arquitetura.md) e no
 [dossie do protocolo](docs/protocolo.md).
@@ -64,14 +66,17 @@ nativos) neste ciclo:
 Falta no smoke E2E de chat/aviso/atualizacao o recebimento e a verificacao do
 update no cliente.
 
-O que **nao** esta implementado (fases 2, 4, 6, e areas de captura/codec/GUI):
-captura de tela nativa, injecao de entrada, codecs H.264/VP9/AV1, GUI do
-controlador, WSS no 443 e instaladores.
+Captura e codec (Fase 2, ver [docs/midia.md](docs/midia.md)): DXGI/GDI + H.264
+validados no Windows 11 ponta a ponta; wlr-screencopy/X11 so compilados.
+
+O que **nao** esta implementado: VP9 e codecs por hardware, captura Wayland via
+portal (GNOME/KDE), injecao de entrada testada, GUI do controlador e instaladores.
 
 ## Comecando
 
-Pre-requisitos: Rust estavel (1.85+) e, no Windows, Visual Studio Build Tools
-com a carga de trabalho C++.
+Pre-requisitos: Rust estavel (1.88+) e um compilador C (o OpenH264 e compilado do
+fonte): no Windows, Visual Studio Build Tools com a carga de trabalho C++; no Linux,
+`gcc`/`clang`.
 
 ```bash
 git clone https://github.com/regispadua/farol.git
@@ -97,7 +102,7 @@ cargo run -p farol-server -- --bind 127.0.0.1:47800
 |---|---|---|
 | 0 | Repositorio, licenca, protocolo, identidade, CI | concluida |
 | 1 | Sinalizacao, P2P e relay com QUIC | relay, TLS verificado no QUIC e hole punching coordenado entregues e testados (loopback); NAT real nao validado |
-| 2 | Captura e controle de tela Windows/Linux | planejado |
+| 2 | Captura e controle de tela Windows/Linux | captura DXGI/GDI + H.264 entregues e testados no Windows; Linux so compilado; entrada, VP9/hardware e GUI pendentes |
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
 | 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; GUI pendente |
 | 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (download HTTPS, aplicar/reverter com `farol-update`), WSS 443 com TLS verificado entregues e testados; 443 no Linux documentada (nao validada); instaladores pendentes |

@@ -7,6 +7,7 @@ mod identity_store;
 mod linux_media;
 #[allow(dead_code)]
 mod media;
+mod video;
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 mod windows_media;
@@ -53,6 +54,20 @@ struct Args {
     /// Nao participa de caminho direto P2P (so relay do servidor).
     #[arg(long)]
     no_p2p: bool,
+
+    /// Backend de captura: auto (Windows: dxgi -> gdi -> sintetica; Linux:
+    /// wlr -> x11 -> sintetica), dxgi, gdi, wlr, x11 ou sintetica.
+    #[arg(long, default_value = "auto")]
+    capture: farol_capture::Backend,
+
+    /// Monitor capturado (indice).
+    #[arg(long, default_value_t = 0)]
+    monitor: u32,
+
+    /// Binario OpenH264 da Cisco (cobre a licenca de patentes do H.264); sem
+    /// ele usa o OpenH264 compilado do codigo-fonte.
+    #[arg(long, env = "FAROL_OPENH264_LIB")]
+    openh264_lib: Option<PathBuf>,
 
     /// Prazo da fase de sondas do hole punching (ms).
     #[arg(long, default_value_t = 2000)]
@@ -242,6 +257,11 @@ async fn main() -> Result<()> {
     }
 
     if args.register {
+        video::configure(video::MediaSettings {
+            capture: args.capture,
+            monitor: args.monitor,
+            openh264_library: args.openh264_lib.clone(),
+        });
         if !args.no_p2p {
             let _ = P2P_SETTINGS.set(P2pSettings {
                 server: args.server,
@@ -677,6 +697,118 @@ async fn send_session_message(
     Ok(())
 }
 
+/// Captura, codifica, fragmenta, cifra (E2E) e envia quadros de video.
+///
+/// Os fragmentos de um quadro seguem em paralelo (um stream por fragmento,
+/// como as demais mensagens de sessao); o quadro seguinte so sai depois que o
+/// anterior foi entregue ou expirou (2 s), o que mantem a ordem para o decoder.
+async fn stream_video(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    headless: bool,
+    req: video::VideoRequest,
+) -> Result<()> {
+    let generation = video::begin(session);
+    let mut rx = video::start(req, headless, generation.clone());
+    let mut frame_id = 0u64;
+    let mut bytes = 0usize;
+    let mut audio_sent = false;
+    while let Some(event) = rx.recv().await {
+        if !generation.current() {
+            break;
+        }
+        match event {
+            video::MediaEvent::Info(info) => {
+                if let farol_core::session_proto::SessionMessage::MediaInfo {
+                    capture,
+                    capture_notes,
+                    encoder,
+                    fallback,
+                    ..
+                } = &info
+                {
+                    println!("midia: sessao={session} captura: {capture}");
+                    for note in capture_notes {
+                        println!("midia: backend indisponivel: {note}");
+                    }
+                    println!("midia: sessao={session} codec: {encoder}");
+                    if let Some(f) = fallback {
+                        println!("midia: fallback: {f}");
+                    }
+                }
+                send_to_session(conn, device, session, sessions, &info).await?;
+                if !audio_sent {
+                    // Fase 3: bloco de audio de teste (captura de audio real pendente).
+                    audio_sent = true;
+                    send_to_session(
+                        conn,
+                        device,
+                        session,
+                        sessions,
+                        &farol_core::session_proto::SessionMessage::AudioChunk {
+                            stream_id: 0,
+                            offset: 0,
+                            data: vec![0u8; 1024],
+                        },
+                    )
+                    .await?;
+                }
+            }
+            video::MediaEvent::Error(err) => {
+                println!("midia: sessao={session} erro: {err}");
+                break;
+            }
+            video::MediaEvent::Frame(f) => {
+                let chunks = farol_core::session_proto::fragment_video_frame(
+                    frame_id, 0, f.width, f.height, f.codec, f.keyframe, &f.data,
+                );
+                frame_id += 1;
+                bytes += f.data.len();
+                let mut pending = tokio::task::JoinSet::new();
+                for chunk in chunks {
+                    let encoded = chunk.encode()?;
+                    let (relay_seq, payload) = {
+                        let guard = sessions.read().await;
+                        let Some(cipher) = guard.get(&session) else {
+                            println!("midia: sessao={session} encerrada; video parado");
+                            return Ok(());
+                        };
+                        cipher.encrypt_next(&encoded)?
+                    };
+                    let env = Envelope::new(Message::Relay {
+                        session,
+                        from: device,
+                        seq: relay_seq,
+                        payload,
+                    });
+                    if env.encode().is_err() {
+                        tracing::warn!("fragmento de video excede MAX_CONTROL_FRAME; descartado");
+                        continue;
+                    }
+                    let Ok((mut s, mut r)) = session_conn(conn, session).open_bi().await else {
+                        println!("midia: sessao={session} conexao perdida; video parado");
+                        return Ok(());
+                    };
+                    let _ = write_envelope(&mut s, &env).await;
+                    let _ = s.finish();
+                    pending.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            r.read_to_end(256),
+                        )
+                        .await;
+                    });
+                }
+                while pending.join_next().await.is_some() {}
+            }
+        }
+    }
+    println!("midia: sessao={session} quadros enviados={frame_id} bytes={bytes}");
+    Ok(())
+}
+
 type Ciphers = tokio::sync::RwLock<
     std::collections::HashMap<
         farol_core::ids::SessionId,
@@ -904,6 +1036,7 @@ async fn end_locked_session(
     sessions.write().await.remove(&session);
     ctx.sessions.write().await.remove(&session);
     drop_p2p(session);
+    video::stop(session);
     Ok(())
 }
 
@@ -1269,99 +1402,43 @@ async fn handle_server_stream(
                     return Ok(());
                 }
                 match smsg {
-                    farol_core::session_proto::SessionMessage::QualityConfig { codec, .. } => {
-                        use crate::media::ScreenCapturer;
-                        let frame = if headless {
-                            let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
-                            capturer.capture_frame(0, codec)
-                        } else {
-                            #[cfg(target_os = "windows")]
-                            let mut capturer = crate::windows_media::WindowsMedia::new();
-                            #[cfg(target_os = "linux")]
-                            let mut capturer = crate::linux_media::LinuxMedia::new();
-                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                            let mut capturer = crate::media::HeadlessMedia::new(1280, 720);
-
-                            capturer.capture_frame(0, codec)
-                        };
-
-                        // Fase 3: sessao de audio — envia bloco de audio no stream 0.
-                        {
-                            let guard = sessions.read().await;
-                            let Some(cipher) = guard.get(&session) else {
-                                return Ok(());
-                            };
-                            send_session_message(
-                                conn,
-                                device,
-                                session,
-                                cipher,
-                                1,
-                                &farol_core::session_proto::SessionMessage::AudioChunk {
-                                    stream_id: 0,
-                                    offset: 0,
-                                    data: vec![0u8; 1024],
-                                },
-                            )
-                            .await?;
-                        }
-
-                        let messages = match frame {
-                            farol_core::session_proto::SessionMessage::VideoFrame {
-                                monitor_id,
-                                width,
-                                height,
+                    farol_core::session_proto::SessionMessage::QualityConfig {
+                        codec,
+                        max_fps,
+                        bitrate_kbps,
+                        frames,
+                    } => {
+                        // libera o controlador ja; os quadros vem em streams proprios
+                        send.finish().ok();
+                        stream_video(
+                            conn,
+                            device,
+                            session,
+                            sessions,
+                            headless,
+                            video::VideoRequest {
                                 codec,
-                                keyframe,
-                                data,
-                            } => farol_core::session_proto::fragment_video_frame(
-                                seq, monitor_id, width, height, codec, keyframe, &data,
-                            ),
-                            other => vec![other],
-                        };
-                        for (i, msg) in messages.into_iter().enumerate() {
-                            let encoded = msg.encode()?;
-                            let _ = i;
-                            let (relay_seq, reply_ct) = {
-                                let guard = sessions.read().await;
-                                let Some(cipher) = guard.get(&session) else {
-                                    return Ok(());
-                                };
-                                cipher.encrypt_next(&encoded)?
-                            };
-                            let resp = Envelope::new(Message::Relay {
-                                session,
-                                from: device,
-                                seq: relay_seq,
-                                payload: reply_ct,
-                            });
-                            // Garante que o `Envelope` final cabe em `MAX_CONTROL_FRAME`.
-                            if resp.encode().is_err() {
-                                tracing::warn!(
-                                    "quadro de tela grande demais para MAX_CONTROL_FRAME; descartado"
-                                );
-                                continue;
-                            }
-                            if let Ok((mut s, mut r)) = session_conn(conn, session).open_bi().await
-                            {
-                                let _ = write_envelope(&mut s, &resp).await;
-                                let _ = s.finish();
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    r.read_to_end(256),
-                                )
-                                .await;
-                            }
-                        }
+                                max_fps,
+                                bitrate_kbps,
+                                frames,
+                            },
+                        )
+                        .await?;
                     }
                     farol_core::session_proto::SessionMessage::InputEvent { event } => {
                         use crate::media::InputInjector;
-                        #[cfg(target_os = "windows")]
-                        let mut injector = crate::windows_media::WindowsMedia::new();
-                        #[cfg(target_os = "linux")]
-                        let mut injector = crate::linux_media::LinuxMedia::new();
-                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                        let mut injector = crate::media::HeadlessMedia::new(1280, 720);
+                        // `--headless` nunca mexe no mouse/teclado reais
+                        let mut injector: Box<dyn InputInjector> = if headless {
+                            Box::new(crate::media::HeadlessMedia::new())
+                        } else {
+                            #[cfg(target_os = "windows")]
+                            let native = crate::windows_media::WindowsMedia::new();
+                            #[cfg(target_os = "linux")]
+                            let native = crate::linux_media::LinuxMedia::new();
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                            let native = crate::media::HeadlessMedia::new();
+                            Box::new(native)
+                        };
 
                         injector.inject(&event);
                         tracing::info!(?event, "evento de entrada injetado");

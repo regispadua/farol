@@ -9,6 +9,8 @@ members = [
     "crates/farol-update",
     "crates/farol-vault",
     "crates/farol-net",
+    "crates/farol-codec",
+    "crates/farol-capture",
 ]
 
 [workspace.package]
@@ -50,6 +52,8 @@ farol-wss = { path = "crates/farol-wss", version = "0.1.0" }
 farol-update = { path = "crates/farol-update", version = "0.1.0" }
 farol-vault = { path = "crates/farol-vault", version = "0.1.0" }
 farol-net = { path = "crates/farol-net", version = "0.1.0" }
+farol-codec = { path = "crates/farol-codec", version = "0.1.0" }
+farol-capture = { path = "crates/farol-capture", version = "0.1.0" }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "_ring"] }
 rustls-native-certs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -61,3 +65,13 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Codec e conversao de cor sao lentos sem otimizacao (testes e build de desenvolvimento).
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.farol-codec]
+opt-level = 3

@@ -104,6 +104,20 @@ atualizacao nem decifra sessoes passadas.
 - Limite: um atacante no caminho que copie o token pode atrapalhar o encontro (cai no
   relay), mas nao estabelece sessao. Validado so em loopback; NAT real nao validado.
 
+## Midia (Fase 8)
+
+- Video so sai depois do acesso concedido: `quality_config` exige a permissao `view`
+  e passa pelo mesmo portao de autenticacao (senha/TOTP) das demais mensagens.
+- Cada fragmento de video e cifrado com a chave da sessao (X25519 + ML-KEM-768) como
+  qualquer mensagem; servidor e relay veem so tamanho e ritmo. O tamanho dos quadros
+  H.264 vaza atividade na tela (quanto mudou), como em todo codec com taxa variavel.
+- O decoder H.264 (OpenH264, C) processa bitstream vindo do par. So roda no
+  controlador, depois do handshake autenticado; o SHA-256 de cada quadro e conferido
+  antes do decode e o tamanho e limitado pelo fragmentador. Mantenha o crate
+  atualizado (`cargo deny check` verifica avisos de seguranca).
+- `--headless` nunca injeta entrada no desktop real (antes injetava no Windows).
+- `--openh264-lib` so carrega binarios cujo SHA-256 esta na lista do crate `openh264`.
+
 ## Acesso governado (Fase 4)
 
 - Allowlist de dispositivos no host (`--allow-device`): fora dela, `ConnectReject Unauthorized`.

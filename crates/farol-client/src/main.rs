@@ -24,9 +24,34 @@ struct Args {
     #[arg(long)]
     send: Option<String>,
 
-    /// Solicita um quadro de tela ao agente apos conectar (demo fase 2).
+    /// Solicita quadros de tela ao agente apos conectar e os decodifica.
     #[arg(long)]
     test_screen: bool,
+
+    /// Codec pedido no --test-screen: h264 (padrao), raw ou vp9 (VP9 nao
+    /// integrado: o host cai para H.264 e avisa).
+    #[arg(long, default_value = "h264", value_parser = parse_codec)]
+    codec: farol_core::session_proto::VideoCodec,
+
+    /// Quantidade de quadros pedidos no --test-screen.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3600))]
+    frames: u32,
+
+    /// FPS maximo pedido ao host.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(1..=60))]
+    fps: u8,
+
+    /// Taxa alvo do video (kbps).
+    #[arg(long, default_value_t = 2000)]
+    bitrate_kbps: u32,
+
+    /// Grava o ultimo quadro decodificado em BMP (conferencia visual).
+    #[arg(long)]
+    save_frame: Option<PathBuf>,
+
+    /// Binario OpenH264 da Cisco para decodificar (opcional).
+    #[arg(long, env = "FAROL_OPENH264_LIB")]
+    openh264_lib: Option<PathBuf>,
 
     /// Envia mensagem de chat ponta a ponta.
     #[arg(long)]
@@ -685,10 +710,12 @@ async fn run_connect(
 
             if args.test_screen {
                 let mut video_assembler = farol_core::session_proto::VideoChunkAssembler::default();
+                let mut video = VideoStats::new(args.openh264_lib.clone());
                 let q = farol_core::session_proto::SessionMessage::QualityConfig {
-                    max_fps: 30,
-                    bitrate_kbps: 2000,
-                    codec: farol_core::session_proto::VideoCodec::RawBgra,
+                    max_fps: args.fps,
+                    bitrate_kbps: args.bitrate_kbps,
+                    codec: args.codec,
+                    frames: args.frames,
                 };
                 let (relay_seq, ct) = cipher.encrypt_next(&q.encode()?)?;
                 let relay = Envelope::new(Message::Relay {
@@ -704,7 +731,11 @@ async fn run_connect(
                     tokio::time::timeout(std::time::Duration::from_secs(2), rr.read_to_end(256))
                         .await;
 
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(5)
+                    + std::time::Duration::from_millis(
+                        u64::from(args.frames) * 2000 / u64::from(args.fps),
+                    );
                 let mut got_frame = false;
                 let mut update_seen = false;
                 loop {
@@ -728,15 +759,29 @@ async fn run_connect(
                                             width,
                                             height,
                                             codec,
+                                            keyframe,
                                             data,
                                             ..
                                         } => {
-                                            println!(
-                                                "\nquadro recebido: {width}x{height} codec={codec:?} bytes={}",
-                                                data.len()
-                                            );
-                                            got_frame = true;
+                                            video.on_frame(false, width, height, codec, keyframe, &data);
+                                            got_frame = video.received >= args.frames;
                                             s2.finish().ok();
+                                        }
+                                        farol_core::session_proto::SessionMessage::MediaInfo {
+                                            capture,
+                                            capture_notes,
+                                            encoder,
+                                            fallback,
+                                            ..
+                                        } => {
+                                            println!("midia: captura: {capture}");
+                                            for note in capture_notes {
+                                                println!("midia: backend indisponivel no host: {note}");
+                                            }
+                                            println!("midia: codec: {encoder}");
+                                            if let Some(f) = fallback {
+                                                println!("midia: fallback: {f}");
+                                            }
                                         }
                                         smsg @ farol_core::session_proto::SessionMessage::VideoChunk {
                                             ..
@@ -745,15 +790,13 @@ async fn run_connect(
                                                 width,
                                                 height,
                                                 codec,
+                                                keyframe,
                                                 data,
                                                 ..
                                             }) = video_assembler.push(smsg)
                                             {
-                                                println!(
-                                                    "\nquadro recebido (VideoChunk remontado): {width}x{height} codec={codec:?} bytes={}",
-                                                    data.len()
-                                                );
-                                                got_frame = true;
+                                                video.on_frame(true, width, height, codec, keyframe, &data);
+                                                got_frame = video.received >= args.frames;
                                                 s2.finish().ok();
                                             }
                                         }
@@ -823,7 +866,26 @@ async fn run_connect(
                             s2.finish().ok();
                         }
                         Ok(Err(err)) => bail!("conexao encerrada: {err}"),
-                        Err(_) => bail!("timeout aguardando quadro de tela"),
+                        Err(_) => bail!(
+                            "timeout aguardando quadro de tela ({} de {} recebidos)",
+                            video.received,
+                            args.frames
+                        ),
+                    }
+                }
+                video.summary();
+                if let Some(path) = &args.save_frame {
+                    match &video.last {
+                        Some(f) => {
+                            write_bmp(path, f)?;
+                            println!(
+                                "quadro salvo: {} ({}x{})",
+                                path.display(),
+                                f.width,
+                                f.height
+                            );
+                        }
+                        None => println!("nenhum quadro decodificado para salvar"),
                     }
                 }
             }
@@ -1014,11 +1076,14 @@ async fn read_envelope(recv: &mut quinn::RecvStream) -> Result<Envelope> {
     let mut prefix = [0u8; LEN_PREFIX];
     recv.read_exact(&mut prefix).await?;
     let len = read_len_prefix(prefix);
-    tracing::warn!(len, "read_envelope: prefixo recebido");
+    if len > farol_core::protocol::MAX_CONTROL_FRAME {
+        bail!("frame grande demais: {len} bytes");
+    }
+    tracing::trace!(len, "read_envelope: prefixo recebido");
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
     let env = decode_frame(&payload)?;
-    tracing::warn!(message = ?env.message, "read_envelope: envelope recebido");
+    tracing::trace!("read_envelope: envelope recebido");
     Ok(env)
 }
 
@@ -1026,6 +1091,110 @@ async fn write_envelope(send: &mut quinn::SendStream, envelope: &Envelope) -> Re
     let frame = encode_frame(envelope)?;
     send.write_all(&frame).await?;
     Ok(())
+}
+
+fn parse_codec(s: &str) -> Result<farol_core::session_proto::VideoCodec, String> {
+    use farol_core::session_proto::VideoCodec;
+    match s.to_ascii_lowercase().as_str() {
+        "h264" | "h.264" | "avc" => Ok(VideoCodec::H264),
+        "raw" | "bgra" | "raw_bgra" => Ok(VideoCodec::RawBgra),
+        "vp9" => Ok(VideoCodec::Vp9),
+        other => Err(format!(
+            "codec desconhecido: {other} (use h264, raw ou vp9)"
+        )),
+    }
+}
+
+/// Decodificacao e estatisticas do video recebido no --test-screen.
+struct VideoStats {
+    decoder: farol_codec::SessionDecoder,
+    received: u32,
+    decoded: u32,
+    errors: u32,
+    bytes: usize,
+    raw_equivalent: usize,
+    last: Option<farol_codec::DecodedFrame>,
+}
+
+impl VideoStats {
+    fn new(openh264: Option<PathBuf>) -> Self {
+        Self {
+            decoder: farol_codec::SessionDecoder::new(openh264),
+            received: 0,
+            decoded: 0,
+            errors: 0,
+            bytes: 0,
+            raw_equivalent: 0,
+            last: None,
+        }
+    }
+
+    fn on_frame(
+        &mut self,
+        assembled: bool,
+        width: u32,
+        height: u32,
+        codec: farol_core::session_proto::VideoCodec,
+        keyframe: bool,
+        data: &[u8],
+    ) {
+        self.received += 1;
+        self.bytes += data.len();
+        self.raw_equivalent += width as usize * height as usize * 4;
+        let decoded = match self.decoder.decode(codec, width, height, keyframe, data) {
+            Ok(Some(f)) => {
+                self.decoded += 1;
+                let s = format!("{}x{}", f.width, f.height);
+                self.last = Some(f);
+                s
+            }
+            Ok(None) => "aguardando keyframe".to_string(),
+            Err(e) => {
+                self.errors += 1;
+                format!("erro ({e:#})")
+            }
+        };
+        println!(
+            "\nquadro recebido{}: {width}x{height} codec={codec:?} keyframe={keyframe} bytes={} decodificado={decoded}",
+            if assembled {
+                " (VideoChunk remontado)"
+            } else {
+                ""
+            },
+            data.len()
+        );
+    }
+
+    fn summary(&self) {
+        if self.received == 0 {
+            return;
+        }
+        let ratio = self.raw_equivalent as f64 / self.bytes.max(1) as f64;
+        println!(
+            "video: {} quadro(s) recebido(s), {} decodificado(s), {} erro(s), {} bytes ({ratio:.1}x menor que BGRA bruto)",
+            self.received, self.decoded, self.errors, self.bytes
+        );
+    }
+}
+
+/// BMP 32 bpp de cima para baixo (sem dependencias).
+fn write_bmp(path: &Path, f: &farol_codec::DecodedFrame) -> Result<()> {
+    let data_len = f.bgra.len() as u32;
+    let mut out = Vec::with_capacity(54 + f.bgra.len());
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + data_len).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(f.width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(f.height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&f.bgra);
+    std::fs::write(path, out).with_context(|| format!("falha ao gravar {}", path.display()))
 }
 
 #[cfg(test)]

@@ -24,11 +24,23 @@
 
 ## Fase 2 - Tela e entrada
 
-- [ ] Captura Windows (DXGI) e Linux (XShm, depois PipeWire)
-- [ ] Injecao de entrada Windows/Linux
-- [ ] Codec VP9 por software e H.264 por hardware
+- [x] Captura Windows: DXGI Desktop Duplication (`DuplicateOutput1` BGRA, FP16 -> sRGB,
+  reabre em `ACCESS_LOST`) com fallback GDI e fonte sintetica explicita (`farol-capture`).
+  **Validado** no Windows 11 (unitario, E2E `tests/fase8_midia.rs`, sessao real 1920x1080)
+- [ ] Captura Linux: wlr-screencopy (Wayland wlroots) e X11 `GetImage` implementados em
+  Rust puro e **so compilados** (`--target x86_64-unknown-linux-gnu`); sem execucao em
+  distro real. GNOME/KDE (portal ScreenCast + PipeWire) e MIT-SHM pendentes
+- [x] Codec H.264 por software (OpenH264, BSD-2-Clause, compilado do fonte) com fallback
+  BGRA bruto e aviso honesto (`MediaInfo.fallback`); quadros fragmentados e cifrados E2E.
+  Validado em unitarios, integracao com a cifra e E2E (relay e P2P). Sem cobertura de
+  patentes no build do fonte: `--openh264-lib` aceita o binario da Cisco (ver `docs/midia.md`)
+- [ ] VP8/VP9 (libvpx: exige nasm/msys, nao integrado; pedir VP9 entrega H.264 com aviso)
+- [ ] H.264/HEVC/AV1 por hardware (Media Foundation, VA-API, NVENC)
+- [ ] Formato binario de midia (hoje JSON dentro do envelope; funcional, mas caro)
+- [ ] Injecao de entrada: Windows (`SendInput`) existe sem teste automatizado; Linux pendente
+  (uinput/libei). `--headless` agora nunca injeta no desktop real
 - [ ] Janela do controlador com ajuste de qualidade
-- [ ] Multi-monitor
+- [ ] Multi-monitor na mesma sessao (hoje um monitor por `--monitor`), cursor e rotacao
 
 ## Fase 3 - Colaboracao
 
@@ -76,7 +88,7 @@
 
 ## Fase 6 - Refinamento
 
-- [ ] Wayland via portal
+- [ ] Wayland via portal (wlr-screencopy ja implementado, so compilado)
 - [ ] Modo privacidade
 - [ ] Gravacao de sessao
 - [ ] Impressao remota e Wake-on-LAN

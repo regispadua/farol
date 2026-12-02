@@ -19,9 +19,9 @@ pub enum VideoCodec {
     /// Quadro bruto BGRA (fallback / teste).
     #[default]
     RawBgra,
-    /// VP9 por software (MIT/BSD).
+    /// VP9 (reservado: libvpx ainda nao integrado; pedir VP9 cai para H.264).
     Vp9,
-    /// H.264 por hardware do sistema.
+    /// H.264 (OpenH264 por software, crate `farol-codec`).
     H264,
 }
 
@@ -118,6 +118,10 @@ pub struct UpdateManifest {
     pub signature: SignatureBytes,
 }
 
+fn default_frames() -> u32 {
+    1
+}
+
 /// Mensagens trocadas dentro do tunel E2E da sessao.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -135,6 +139,25 @@ pub enum SessionMessage {
         bitrate_kbps: u32,
         /// Codec preferido.
         codec: VideoCodec,
+        /// Quadros a enviar (0 = continuo ate o fim da sessao ou novo
+        /// `QualityConfig`). Ausente = 1 (compativel com clientes antigos).
+        #[serde(default = "default_frames")]
+        frames: u32,
+    },
+    /// Resposta do host ao `QualityConfig`: o que esta sendo de fato usado.
+    MediaInfo {
+        /// Backend e saida de captura (ex.: `DXGI Desktop Duplication, monitor 0`).
+        capture: String,
+        /// Backends tentados antes e por que falharam.
+        #[serde(default)]
+        capture_notes: Vec<String>,
+        /// Encoder em uso (codec e origem da biblioteca).
+        encoder: String,
+        /// Codec dos quadros que seguem.
+        codec: VideoCodec,
+        /// Motivo, quando o codec difere do pedido.
+        #[serde(default)]
+        fallback: Option<String>,
     },
     /// Quadro de video capturado pelo host.
     VideoFrame {
@@ -563,6 +586,27 @@ mod tests {
         assert_eq!(
             SessionMessage::decode(&denied.encode().unwrap()).unwrap(),
             denied
+        );
+    }
+
+    #[test]
+    fn quality_config_sem_frames_vale_um_e_media_info_ida_e_volta() {
+        let antigo =
+            br#"{"type":"quality_config","max_fps":30,"bitrate_kbps":2000,"codec":"raw_bgra"}"#;
+        match SessionMessage::decode(antigo).unwrap() {
+            SessionMessage::QualityConfig { frames, .. } => assert_eq!(frames, 1),
+            other => panic!("inesperado: {other:?}"),
+        }
+        let info = SessionMessage::MediaInfo {
+            capture: "DXGI Desktop Duplication, monitor 0".into(),
+            capture_notes: vec![],
+            encoder: "H.264 via OpenH264".into(),
+            codec: VideoCodec::H264,
+            fallback: Some("VP9 (libvpx) nao integrado".into()),
+        };
+        assert_eq!(
+            SessionMessage::decode(&info.encode().unwrap()).unwrap(),
+            info
         );
     }
 }

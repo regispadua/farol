@@ -16,6 +16,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 farol-core.workspace = true
+farol-capture.workspace = true
+farol-codec.workspace = true
 farol-wss.workspace = true
 farol-net.workspace = true
 farol-update.workspace = true

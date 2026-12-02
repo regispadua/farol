@@ -1,11 +1,8 @@
 //! Abstracao de codecs de video para os quadros da sessao.
 //!
-//! Define os traits `VideoEncoder` e `VideoDecoder` usados pelo agente e pelo
-//! cliente, com implementacao `RawBgraCodec` para fallback e testes.
-//!
-//! Uma compressao basica de scanline eh aplicada automaticamente quando o
-//! quadro excede o limite de `MAX_CONTROL_FRAME` (64 KiB), para permitir
-//! testes de captura de tela em ambientes sem bibliotecas nativas de codec.
+//! Nucleo puro (sem C): traits basicos, `RawBgraCodec` e utilitarios de
+//! redimensionamento de BGRA. Os codecs reais (H.264 via OpenH264) ficam no
+//! crate `farol-codec`; o nucleo nao finge comprimir.
 
 use crate::error::Result;
 use crate::session_proto::VideoCodec;
@@ -48,76 +45,6 @@ impl VideoDecoder for RawBgraCodec {
 
     fn decode(&mut self, _width: u32, _height: u32, data: &[u8]) -> Result<Vec<u8>> {
         Ok(data.to_vec())
-    }
-}
-
-/// Codec VP9 por software (MIT/BSD licenciado).
-/// Em ambientes sem a biblioteca `libvpx`, este codec faz fallback para
-/// `RawBgraCodec`. Quando `libvpx` estiver disponível, a implementacao
-/// real usara `vpx_encoder_encode`/`vpx_codec_decode` para compressao
-/// e decompressao de quadros VP9.
-pub struct Vp9Codec;
-
-impl VideoEncoder for Vp9Codec {
-    fn codec(&self) -> VideoCodec {
-        VideoCodec::Vp9
-    }
-
-    fn encode(&mut self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
-        // Fallback para RawBgra quando libvpx nao esta disponivel
-        // TODO: Quando libvpx disponivel, usar vpx_encoder_encode
-        eprintln!("AVISO: Vp9Codec.encode chamada sem libvpx - retornando RawBgra");
-        let mut raw = RawBgraCodec;
-        raw.encode(width, height, bgra)
-    }
-}
-
-impl VideoDecoder for Vp9Codec {
-    fn codec(&self) -> VideoCodec {
-        VideoCodec::Vp9
-    }
-
-    fn decode(&mut self, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>> {
-        // Fallback para RawBgra quando libvpx nao esta disponivel
-        // TODO: Quando libvpx disponivel, usar vpx_codec_decode
-        eprintln!("AVISO: Vp9Codec.decode chamada sem libvpx - retornando RawBgra");
-        let mut raw = RawBgraCodec;
-        raw.decode(width, height, data)
-    }
-}
-
-/// Codec H.264 por hardware do sistema (DXVA no Windows, VDA no macOS, ou software).
-/// Em ambientes sem a biblioteca nativa, este codec faz fallback para
-/// `RawBgraCodec`. Quando as bibliotecas nativas estiverem disponíveis
-/// (libvpx para VP9, DXVA/H.264 SDK para H.264), a implementacao real
-/// usara as APIs correspondentes para compressao e decompressao.
-pub struct H264Codec;
-
-impl VideoEncoder for H264Codec {
-    fn codec(&self) -> VideoCodec {
-        VideoCodec::H264
-    }
-
-    fn encode(&mut self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
-        // Fallback para RawBgra quando SDKs nativos nao estao disponiveis
-        // TODO: Quando DXVA/H.264 SDK disponivel, usar codificador hardware
-        eprintln!("AVISO: H264Codec.encode chamada sem SDK nativo - retornando RawBgra");
-        let mut raw = RawBgraCodec;
-        raw.encode(width, height, bgra)
-    }
-}
-
-impl VideoDecoder for H264Codec {
-    fn codec(&self) -> VideoCodec {
-        VideoCodec::H264
-    }
-
-    fn decode(&mut self, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>> {
-        // Fallback para RawBgra quando SDKs nativos nao estao disponiveis
-        // TODO: Quando DXVA/H.264 SDK disponivel, usar decodificador hardware
-        eprintln!("AVISO: H264Codec.decode chamada sem SDK nativo - retornando RawBgra");
-        let mut raw = RawBgraCodec;
-        raw.decode(width, height, data)
     }
 }
 

@@ -1,0 +1,16 @@
+[package]
+name = "farol-codec"
+description = "Codecs de video do Farol: H.264 (OpenH264, BSD-2-Clause) e BGRA bruto de fallback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+farol-core.workspace = true
+openh264 = { version = "=0.9.0", features = ["source", "libloading"] }

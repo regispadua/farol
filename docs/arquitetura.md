@@ -51,14 +51,16 @@ relay, ele encaminha pacotes criptografados ponta a ponta: nao tem as chaves.
 - **Rust puro, entregue e validado:** envelope de controle, handshake com chave
   hibrida X25519 + ML-KEM-768, relay/rendezvous, transferencia de arquivo
   (chunks + `FileAck` + SHA-256) e quadro de avisos com anti-rollback.
-- **Pendente:** captura/entrada/codec/GUI (fases 2, 5 e 6), WSS na 443 e
+- **Entregue na Fase 2 (Windows):** captura DXGI/GDI e H.264 (OpenH264) dentro da
+  sessao cifrada; captura Linux (wlr-screencopy/X11) so compilada.
+- **Pendente:** injecao de entrada testada, codecs por hardware/VP9, GUI e
   instaladores.
 
 ## Plataformas
 
 | Recurso | Windows 10/11 | Linux X11 | Linux Wayland |
 |---|---|---|---|
-| Captura | Desktop Duplication (DXGI) | XShm | portal PipeWire |
+| Captura | DXGI Desktop Duplication -> GDI (validado) | `GetImage` via x11rb (so compilado; MIT-SHM pendente) | wlr-screencopy (so compilado); portal PipeWire pendente |
 | Entrada | `SendInput` | XTEST | portal RemoteDesktop |
 | Tela bloqueada | credencial de sessao (fase 4) | logind/GDM (fase 4) | limitado pelo compositor |
 
@@ -67,9 +69,11 @@ Isso e limitacao da plataforma, nao do Farol; sera documentado na interface.
 
 ## Codecs
 
-- H.264 por hardware (Media Foundation / VA-API), sem distribuir binario de codec.
-- VP9 por software como padrao livre de patentes de distribuicao.
-- AV1 opcional quando houver suporte de hardware.
+- **Entregue:** H.264 por software via OpenH264 (BSD-2-Clause) no crate `farol-codec`,
+  com fallback BGRA bruto. Build do fonte sem licenca de patentes; o binario da Cisco
+  pode ser carregado com `--openh264-lib`. Detalhes em [midia.md](midia.md).
+- **Pendente:** H.264/HEVC por hardware (Media Foundation / VA-API / NVENC), VP9 (libvpx)
+  como padrao livre de royalties, AV1 quando houver suporte de hardware.
 
 ## Atualizacao
 

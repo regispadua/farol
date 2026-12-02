@@ -1,19 +1,10 @@
-//! Abstracao de captura de tela, codecs e injecao de entrada do agente.
+//! Injecao de entrada do agente.
 //!
-//! Fornece uma interface uniforme para multiplos monitores, permitindo
-//! backends nativos (DXGI/GDI no Windows, XShm/PipeWire no Linux) e um
-//! backend `HeadlessMedia` para testes automatizados e ambientes sem tela.
+//! A captura de tela fica no crate `farol-capture` (DXGI/GDI no Windows,
+//! wlr-screencopy/X11 no Linux, fonte sintetica) e o codec em `farol-codec`;
+//! veja `video.rs`. `HeadlessMedia` so conta eventos (testes, CI, `--headless`).
 
-use farol_core::session_proto::{InputKind, MonitorInfo, SessionMessage, VideoCodec};
-
-/// Fonte de captura de tela por monitor.
-pub trait ScreenCapturer: Send + Sync {
-    /// Lista os monitores disponiveis.
-    fn monitors(&self) -> Vec<MonitorInfo>;
-
-    /// Captura um quadro do monitor indicado.
-    fn capture_frame(&mut self, monitor_id: u32, codec: VideoCodec) -> SessionMessage;
-}
+use farol_core::session_proto::InputKind;
 
 /// Injetor de eventos de mouse e teclado no sistema operacional.
 pub trait InputInjector: Send + Sync {
@@ -21,44 +12,16 @@ pub trait InputInjector: Send + Sync {
     fn inject(&mut self, event: &InputKind);
 }
 
-/// Backend sem tela para testes, CI e sessoes de diagnostico.
+/// Backend sem efeito no sistema, para testes, CI e `--headless`.
+#[derive(Default)]
 pub struct HeadlessMedia {
-    width: u32,
-    height: u32,
     pub injected_events: usize,
 }
 
 impl HeadlessMedia {
-    /// Cria um backend headless com resolucao padrao 1280x720.
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            injected_events: 0,
-        }
-    }
-}
-
-impl ScreenCapturer for HeadlessMedia {
-    fn monitors(&self) -> Vec<MonitorInfo> {
-        vec![MonitorInfo {
-            id: 0,
-            name: "Primary".into(),
-            width: self.width,
-            height: self.height,
-            primary: true,
-        }]
-    }
-
-    fn capture_frame(&mut self, monitor_id: u32, codec: VideoCodec) -> SessionMessage {
-        SessionMessage::VideoFrame {
-            monitor_id,
-            width: self.width,
-            height: self.height,
-            codec,
-            keyframe: true,
-            data: vec![0u8; 16],
-        }
+    /// Cria o backend headless.
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -72,25 +35,23 @@ impl InputInjector for HeadlessMedia {
 mod tests {
     use super::*;
     use farol_core::session_proto::MouseButton;
+    use std::time::Duration;
 
     #[test]
     fn captura_e_injecao_headless_funcionam() {
-        let mut media = HeadlessMedia::new(1920, 1080);
-        let mons = media.monitors();
-        assert_eq!(mons.len(), 1);
-        assert!(mons[0].primary);
+        // captura headless = fonte sintetica explicita do farol-capture
+        let mut cap = farol_capture::open(&farol_capture::CaptureOptions {
+            backend: farol_capture::Backend::Synthetic,
+            synthetic_size: (1920, 1080),
+            ..Default::default()
+        })
+        .unwrap()
+        .capturer;
+        let frame = cap.capture(Duration::ZERO).unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (1920, 1080));
+        assert!(frame.is_valid());
 
-        let frame = media.capture_frame(0, VideoCodec::Vp9);
-        assert!(matches!(
-            frame,
-            SessionMessage::VideoFrame {
-                width: 1920,
-                height: 1080,
-                codec: VideoCodec::Vp9,
-                ..
-            }
-        ));
-
+        let mut media = HeadlessMedia::new();
         media.inject(&InputKind::MouseButton {
             button: MouseButton::Left,
             pressed: true,

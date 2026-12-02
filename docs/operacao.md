@@ -146,7 +146,27 @@ farol-agent --data-dir /var/lib/farol --allow-device <ID> --register --server <h
   `--lockout-max-secs` (3600); estado em `<data-dir>/lockouts.json`. Para liberar
   um dispositivo antes do prazo, pare o agente e remova a entrada do arquivo.
 
-## 6. Estado de validacao
+## 6. Captura e codec de video
+
+```sh
+farol-agent ... --capture auto      # dxgi -> gdi -> sintetica (Windows); wlr -> x11 -> sintetica (Linux)
+farol-agent ... --capture gdi --monitor 0
+farol-agent ... --openh264-lib /opt/farol/openh264-2.6.0-linux64.7.so   # binario Cisco (patentes)
+farol-client --connect <ID> ... --test-screen --codec h264 --frames 30 --fps 30 --save-frame q.bmp
+```
+
+- O agente imprime `midia: ... captura: <backend>` e `codec: <encoder>`; o cliente
+  recebe o mesmo em `MediaInfo`, inclusive backends que falharam e fallbacks de codec.
+- Servico Windows em sessao 0 nao enxerga o desktop do usuario: DXGI falha e GDI vem
+  preto. Rode o agente na sessao do usuario (tarefa agendada no logon) ate o servico
+  com helper por sessao existir.
+- Wayland: so compositores wlroots (`wlr-screencopy`); GNOME/KDE caem para X11
+  (XWayland raramente expoe a tela inteira) ou para a fonte sintetica, com aviso.
+- H.264 compilado do fonte nao tem licenca de patentes; veja `docs/midia.md`.
+- `cargo run -p farol-capture --example probe -- auto 5` diagnostica a captura
+  sem rede e sem gravar imagem.
+
+## 7. Estado de validacao
 
 | Item | Validado | Como |
 |---|---|---|
@@ -161,3 +181,7 @@ farol-agent --data-dir /var/lib/farol --allow-device <ID> --register --server <h
 | Verificacao do certificado QUIC (CA valida aceita; CA errada, nome divergente, sem CA recusados) | sim | unitario `farol-net` + E2E `tests/fase7_tls_p2p.rs` |
 | Hole punching coordenado, QUIC direto e fallback para relay | sim (loopback) | unitario `farol-net` + E2E `tests/fase7_tls_p2p.rs` |
 | Hole punching atraves de NAT real / IPv6 | **nao** | sem ambiente com NAT nesta validacao |
+| Captura DXGI/GDI + H.264 ponta a ponta (cifrado, relay e P2P) | sim (Windows 11) | unitarios `farol-capture`/`farol-codec`, E2E `tests/fase8_midia.rs`, sessao manual 1920x1080 |
+| Fallbacks de midia (bruto, VP9 -> H.264, OpenH264 ausente -> bruto) | sim | E2E `tests/fase8_midia.rs` |
+| Captura wlr-screencopy / X11 | **nao** (so compilado) | sem ambiente Linux nesta validacao |
+| Binario OpenH264 da Cisco (`--openh264-lib`) | **nao** | binario nao baixado nesta validacao |
