@@ -47,7 +47,7 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 hmac = "0.12"
-sha1 = "0.10"
+sha1 = "0.11"
 subtle = "2"
 farol-wss = { path = "crates/farol-wss", version = "0.1.0" }
 farol-update = { path = "crates/farol-update", version = "0.1.0" }
