@@ -27,7 +27,7 @@ zeroize.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

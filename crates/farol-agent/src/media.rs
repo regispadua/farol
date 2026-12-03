@@ -12,6 +12,22 @@ pub trait InputInjector: Send + Sync {
     fn inject(&mut self, event: &InputKind);
 }
 
+/// Tamanho da tela usado pelo injetor nativo (`None` = sem escala).
+pub fn screen_size() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+        // SAFETY: sem ponteiros.
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
 /// Backend sem efeito no sistema, para testes, CI e `--headless`.
 #[derive(Default)]
 pub struct HeadlessMedia {

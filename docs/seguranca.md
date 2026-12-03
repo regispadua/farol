@@ -177,6 +177,13 @@ atualizacao nem decifra sessoes passadas.
   com trilha adulterada. Senhas e codigos nunca sao gravados.
 - Limite: a cadeia detecta adulteracao, mas quem controla o disco pode apagar o arquivo inteiro;
   envio da trilha para coletor externo e pendente.
+- Aceite visual no host (`farol-gui consent`, GUI etapa 1):
+  - Usado sem `--headless`, sem `--accept-all` e sem senha.
+  - Mostra o ID, a impressao digital e as permissoes pedidas, destacando `privacy`, `record` e `wake`.
+  - Padrao seguro: Esc, fechar, prazo (`--consent-timeout-secs`, 5-25 s), programa ausente ou sem desktop sao todos **recusa**. Enter nao aceita.
+  - Resultado auditado (`consent_prompt`).
+  - O gancho de teste `FAROL_GUI_TEST_CONSENT` so vale em build de depuracao.
+- GUI do controlador: senha e TOTP nao vao para `gui-recents.json` e sao apagados do formulario ao conectar.
 
 ## Atualizacao
 

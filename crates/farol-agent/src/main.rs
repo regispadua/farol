@@ -1,6 +1,7 @@
 //! Agente residente do Farol.
 
 mod access_ctx;
+mod consent;
 mod identity_store;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
@@ -120,6 +121,17 @@ struct Args {
     /// Usa backend headless (sem tela real) para testes/smoke.
     #[arg(long)]
     headless: bool,
+
+    /// Programa do dialogo de aceite (`farol-gui`). Padrao: `farol-gui` ao
+    /// lado deste executavel. Usado so sem `--headless`, sem `--accept-all` e
+    /// sem senha de acesso nao assistido; sem dialogo, a oferta e recusada.
+    #[arg(long)]
+    consent_ui: Option<PathBuf>,
+
+    /// Prazo (s) para o usuario do host aceitar; depois, recusa automatica.
+    #[arg(long, default_value_t = consent::DEFAULT_TIMEOUT_SECS,
+          value_parser = clap::value_parser!(u64).range(5..=consent::MAX_TIMEOUT_SECS))]
+    consent_timeout_secs: u64,
 
     /// No modo privacidade, tenta bloquear teclado/mouse locais (Windows,
     /// `BlockInput`; exige processo elevado; Ctrl+Alt+Del sempre libera).
@@ -264,6 +276,10 @@ async fn main() -> Result<()> {
 
     if args.register {
         privacy::configure(args.privacy_block_input);
+        let _ = CONSENT.set(consent::ConsentSettings {
+            program: args.consent_ui.clone().or_else(consent::default_program),
+            timeout: std::time::Duration::from_secs(args.consent_timeout_secs),
+        });
         video::configure(video::MediaSettings {
             capture: args.capture,
             monitor: args.monitor,
@@ -355,6 +371,7 @@ struct P2pSettings {
 }
 
 static P2P_SETTINGS: std::sync::OnceLock<P2pSettings> = std::sync::OnceLock::new();
+static CONSENT: std::sync::OnceLock<consent::ConsentSettings> = std::sync::OnceLock::new();
 
 /// Caminhos diretos ativos por sessao (o envio prefere o direto).
 static P2P_LINKS: std::sync::LazyLock<
@@ -768,6 +785,7 @@ async fn stream_video(
                 break;
             }
             video::MediaEvent::Frame(f) => {
+                video::note_frame_size(session, f.width, f.height);
                 let chunks = farol_core::session_proto::fragment_video_frame(
                     frame_id, 0, f.width, f.height, f.codec, f.keyframe, &f.data,
                 );
@@ -1328,18 +1346,49 @@ async fn handle_server_stream(
             let reject_reason = if !ctx.policy.device_allowed(&from) {
                 Some((
                     farol_core::protocol::RejectReason::Unauthorized,
-                    "dispositivo fora da lista de permitidos",
+                    "dispositivo fora da lista de permitidos".to_string(),
                 ))
             } else if ctx.device_locked(&from).is_some() {
                 Some((
                     farol_core::protocol::RejectReason::Locked,
-                    "dispositivo bloqueado temporariamente apos falhas de autenticacao",
+                    "dispositivo bloqueado temporariamente apos falhas de autenticacao".to_string(),
                 ))
             } else if !(accept_all || ctx.policy.requires_auth()) {
-                Some((
-                    farol_core::protocol::RejectReason::Denied,
-                    "sem --accept-all e sem senha de acesso nao assistido",
-                ))
+                if headless {
+                    Some((
+                        farol_core::protocol::RejectReason::Denied,
+                        "sem --accept-all e sem senha de acesso nao assistido".to_string(),
+                    ))
+                } else {
+                    // GUI: o usuario local decide (recusa por padrao)
+                    println!("aceite: perguntando ao usuario local (sessao={session})");
+                    let outcome = match CONSENT.get() {
+                        Some(cfg) => {
+                            consent::ask(
+                                cfg,
+                                &session.to_string(),
+                                &from.to_string(),
+                                &from_key.fingerprint(),
+                                permissions,
+                            )
+                            .await
+                        }
+                        None => consent::Outcome::Unavailable("nao configurado".into()),
+                    };
+                    println!("aceite: {}", outcome.label());
+                    ctx.audit(farol_core::access::AuditEvent::ConsentPrompt {
+                        session: session.to_string(),
+                        peer: from.to_string(),
+                        permissions,
+                        outcome: outcome.label(),
+                    });
+                    (outcome != consent::Outcome::Accept).then(|| {
+                        (
+                            farol_core::protocol::RejectReason::Denied,
+                            outcome.reject_reason(),
+                        )
+                    })
+                }
             } else {
                 None
             };
@@ -1370,13 +1419,15 @@ async fn handle_server_stream(
                     candidates,
                 })
             } else {
-                let (reason, why) = reject_reason
-                    .unwrap_or((farol_core::protocol::RejectReason::Denied, "recusado"));
+                let (reason, why) = reject_reason.unwrap_or((
+                    farol_core::protocol::RejectReason::Denied,
+                    "recusado".to_string(),
+                ));
                 println!("recusando sessao {session}: {why}");
                 ctx.audit(farol_core::access::AuditEvent::ConnectionRejected {
                     session: session.to_string(),
                     peer: from.to_string(),
-                    reason: why.into(),
+                    reason: why,
                 });
                 Envelope::new(Message::ConnectReject { session, reason })
             };
@@ -1542,6 +1593,29 @@ async fn handle_server_stream(
                             Box::new(native)
                         };
 
+                        // controlador manda pixels do quadro recebido
+                        let event = match (event, video::frame_size(session)) {
+                            (
+                                farol_core::session_proto::InputKind::MouseMove {
+                                    x,
+                                    y,
+                                    monitor_id,
+                                },
+                                Some(frame),
+                            ) => {
+                                let (x, y) = match crate::media::screen_size() {
+                                    Some(screen) if !headless => {
+                                        video::frame_to_screen(x, y, frame, screen)
+                                    }
+                                    _ => (x, y),
+                                };
+                                farol_core::session_proto::InputKind::MouseMove { x, y, monitor_id }
+                            }
+                            (e, _) => e,
+                        };
+                        if headless {
+                            println!("entrada (headless, nao injetada): {event:?}");
+                        }
                         injector.inject(&event);
                         tracing::info!(?event, "evento de entrada injetado");
                     }

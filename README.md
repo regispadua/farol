@@ -13,7 +13,8 @@ por infraestrutura de terceiros. Todo o codigo e MIT.
 > **Status:** alfa inicial. Fases 0 e 1 entregues (identidade, handshake com chave
 > hibrida, relay, TLS verificado e hole punching em loopback). Fase 2 em andamento:
 > captura de tela real no Windows (DXGI/GDI) com H.264 (OpenH264) dentro da sessao
-> cifrada; captura Linux so compilada. Ainda **nao** ha interface grafica.
+> cifrada; captura Linux so compilada. Primeira etapa da interface grafica (`farol-gui`):
+> cliente com video e entrada e dialogo de aceite no host.
 
 ## Recursos planejados
 
@@ -42,7 +43,8 @@ flowchart LR
 | [`farol-core`](crates/farol-core) | Protocolo, IDs e identidade criptografica. Sem I/O. |
 | [`farol-server`](crates/farol-server) | Sinalizacao (rendezvous), relay, API, quadro de avisos, atualizacoes. |
 | [`farol-agent`](crates/farol-agent) | Servico residente no host: captura de tela, entrada, arquivos. |
-| [`farol-client`](crates/farol-client) | Interface do controlador. |
+| [`farol-client`](crates/farol-client) | Controlador em linha de comando (CLI/headless). |
+| [`farol-gui`](crates/farol-gui) | Cliente grafico (egui) e dialogo de aceite do host. |
 | [`farol-capture`](crates/farol-capture) | Captura de tela: DXGI/GDI (Windows), wlr-screencopy/X11 (Linux), sintetica. |
 | [`farol-codec`](crates/farol-codec) | H.264 via OpenH264 (BSD-2-Clause) e BGRA bruto de fallback. |
 
@@ -74,8 +76,15 @@ gravacao local selada (`.frec`) e Wake-on-LAN, com permissoes proprias e auditor
 validados em unitarios e E2E (`tests/fase9_backend.rs`). Bloqueio de entrada local,
 privacidade no Linux e WOL em rede fisica nao validados.
 
+GUI, etapa 1 (ver [docs/gui.md](docs/gui.md)):
+- Cliente grafico: conexao, recentes e favoritos, senha/TOTP, video em tempo real, teclado e mouse, barra de status.
+- Dialogo de aceite no host, com prazo e recusa segura.
+
+Validado com testes de estado, testes offscreen, E2E contra servidor e agente reais e uso manual no Windows 11. Nao foi executada no Linux.
+
 O que **nao** esta implementado: VP9 e codecs por hardware, captura Wayland via
-portal (GNOME/KDE), injecao de entrada testada, GUI do controlador e instaladores.
+portal (GNOME/KDE), injecao de entrada no Linux, segunda etapa da GUI (privacidade,
+gravacao, player `.frec`, Wake-on-LAN, chat/arquivos/clipboard na tela) e instaladores.
 
 ## Comecando
 
@@ -101,17 +110,26 @@ Subir o servidor:
 cargo run -p farol-server -- --bind 127.0.0.1:47800
 ```
 
+Abrir o cliente grafico (o CLI `farol-client` continua disponivel):
+
+```bash
+cargo run -p farol-gui --release -- --server 127.0.0.1:47800 --connect <ID-DO-HOST>
+```
+
+No host, sem `--headless`, o agente pergunta ao usuario local antes de cada sessao
+(`--consent-ui`, `--consent-timeout-secs`). Detalhes em [docs/gui.md](docs/gui.md).
+
 ## Roadmap
 
 | Fase | Entrega | Estado |
 |---|---|---|
 | 0 | Repositorio, licenca, protocolo, identidade, CI | concluida |
 | 1 | Sinalizacao, P2P e relay com QUIC | relay, TLS verificado no QUIC e hole punching coordenado entregues e testados (loopback); NAT real nao validado |
-| 2 | Captura e controle de tela Windows/Linux | captura DXGI/GDI + H.264 entregues e testados no Windows; Linux so compilado; entrada, VP9/hardware e GUI pendentes |
+| 2 | Captura e controle de tela Windows/Linux | captura DXGI/GDI + H.264 entregues e testados no Windows; Linux so compilado; GUI etapa 1 (video + entrada) entregue; injecao Linux, VP9/hardware pendentes |
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
-| 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; GUI pendente |
+| 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; aceite visual no host entregue |
 | 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (download HTTPS, aplicar/reverter com `farol-update`), WSS 443 com TLS verificado entregues e testados; 443 no Linux documentada (nao validada); instaladores pendentes |
-| 6 | Wayland, multi-monitor, modo privacidade, gravacao, Wake-on-LAN | backend de privacidade (Windows), gravacao e WOL entregues e testados; Wayland portal, multi-monitor e GUI pendentes |
+| 6 | Wayland, multi-monitor, modo privacidade, gravacao, Wake-on-LAN | backend de privacidade (Windows), gravacao e WOL entregues e testados; Wayland portal, multi-monitor e telas da GUI (etapa 2) pendentes |
 
 ## Seguranca
 

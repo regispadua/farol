@@ -231,6 +231,29 @@ impl Permissions {
         }
         Ok(p)
     }
+
+    /// Lista canonica (`view,input,...`; `none` se vazia), lida de volta por
+    /// [`Permissions::parse_list`].
+    pub fn to_list(self) -> String {
+        let items: Vec<&str> = [
+            (self.view, "view"),
+            (self.input, "input"),
+            (self.clipboard, "clipboard"),
+            (self.files, "files"),
+            (self.chat, "chat"),
+            (self.privacy, "privacy"),
+            (self.record, "record"),
+            (self.wake, "wake"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if items.is_empty() {
+            "none".into()
+        } else {
+            items.join(",")
+        }
+    }
 }
 
 /// Politica de acesso do host.
@@ -575,6 +598,17 @@ pub enum AuditEvent {
         /// Gravando?
         active: bool,
     },
+    /// Pedido de aceite mostrado ao usuario local do host (GUI).
+    ConsentPrompt {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// Permissoes pedidas.
+        permissions: Permissions,
+        /// `accept`, `reject`, `timeout` ou `unavailable` (com detalhe).
+        outcome: String,
+    },
     /// Magic packet Wake-on-LAN pedido pelo controlador (Fase 6).
     WakeRequested {
         /// Sessao.
@@ -709,6 +743,32 @@ mod tests {
 
     fn device() -> DeviceId {
         Identity::generate().public_key().device_id()
+    }
+
+    #[test]
+    fn lista_de_permissoes_ida_e_volta() {
+        for p in [
+            Permissions::NONE,
+            Permissions::FULL,
+            Permissions::ALL,
+            Permissions::VIEW_ONLY,
+            Permissions {
+                privacy: true,
+                ..Permissions::FULL
+            },
+        ] {
+            assert_eq!(
+                Permissions::parse_list(&p.to_list()).unwrap(),
+                p,
+                "{}",
+                p.to_list()
+            );
+        }
+        assert_eq!(Permissions::NONE.to_list(), "none");
+        assert_eq!(
+            Permissions::ALL.to_list(),
+            "view,input,clipboard,files,chat,privacy,record,wake"
+        );
     }
 
     #[test]

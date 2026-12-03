@@ -43,7 +43,11 @@
   fallback WSS (`tests/fase9_backend.rs`)
 - [ ] Injecao de entrada: Windows (`SendInput`) existe sem teste automatizado; Linux pendente
   (uinput/libei). `--headless` agora nunca injeta no desktop real
-- [ ] Janela do controlador com ajuste de qualidade
+- [x] Janela do controlador (`farol-gui`, etapa 1).
+  - Video H.264/bruto em tempo real, teclado e mouse em coordenadas do quadro (escala proporcional no host) e barra de status (caminho, codec, FPS, RTT).
+  - Qualidade (codec/FPS/bitrate) escolhida antes de conectar.
+  - Validado em offscreen e E2E (`crates/farol-gui/tests`) e manualmente no Windows 11 (build de depuracao).
+- [ ] Ajuste de qualidade durante a sessao na GUI
 - [ ] Multi-monitor na mesma sessao (hoje um monitor por `--monitor`), cursor e rotacao
 
 ## Fase 3 - Colaboracao
@@ -72,7 +76,12 @@
 - [x] Bloqueio temporario por dispositivo entre sessoes e reinicios (`lockouts.json`,
   `--lockout-threshold` 5, `--lockout-secs` 300 dobrando ate `--lockout-max-secs` 3600;
   `ConnectReject Locked`); reconectar nao zera o contador. Validado em E2E no Windows
-- [ ] Prompt de aceite na tela do host (GUI) e politicas por dispositivo
+- [x] Prompt de aceite na tela do host (`farol-gui consent`).
+  - Mostra o ID, a impressao digital e as permissoes pedidas.
+  - Esc, fechar, prazo ou falha resultam em recusa. Auditado como `consent_prompt`.
+  - Validado em E2E (aceitar, recusar, prazo e programa ausente) e com clique real no Windows 11.
+- [ ] Politicas de aceite por dispositivo
+- [ ] Aceite com o agente como servico do Windows (sessao 0 nao tem desktop; hoje recusa)
 
 ## Fase 5 - Operacao
 
@@ -118,3 +127,16 @@ Backend entregue nesta rodada; telas e botoes ficam para a fase de GUI.
 - [ ] Wake-on-LAN em rede fisica (broadcast real acordando uma maquina): **nao validado**
 - [ ] Impressao remota
 
+
+## GUI - etapa 2
+
+Etapa 1 entregue (ver `docs/gui.md`). Pendente:
+
+- [ ] Botoes de modo privacidade e gravacao na barra da sessao
+- [ ] Player de gravacoes `.frec` com verificacao do selo
+- [ ] Tela de Wake-on-LAN (agenda e envio)
+- [ ] Chat, arquivos e quadro de avisos na GUI
+- [ ] Clipboard com backend de licenca permitida (o `arboard` puxa BSL-1.0)
+- [ ] Multi-monitor e entrada fora do monitor principal; injecao no Linux
+- [ ] GUI executada no Linux (X11/Wayland): **so compilada nesta rodada**
+- [ ] Acessibilidade (accesskit), medicao de FPS/CPU em release

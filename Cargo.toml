@@ -11,6 +11,7 @@ members = [
     "crates/farol-net",
     "crates/farol-codec",
     "crates/farol-capture",
+    "crates/farol-gui",
 ]
 
 [workspace.package]

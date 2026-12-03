@@ -1,0 +1,42 @@
+[package]
+name = "farol-gui"
+description = "Interface grafica do Farol: cliente controlador e dialogo de aceite do host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "farol-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+# egui + egui_glow + glutin direto (sem eframe): o eframe liga a area de
+# transferencia do egui-winit (arboard -> clipboard-win, BSL-1.0, fora do
+# deny.toml). Sem `default_fonts`: as fontes embutidas trazem OFL/UFL; a GUI
+# carrega uma fonte do sistema em tempo de execucao.
+egui = { version = "0.33", default-features = false }
+egui-winit = { version = "0.33", default-features = false, features = ["x11", "wayland"] }
+egui_glow = { version = "0.33", default-features = false, features = ["winit", "x11", "wayland"] }
+glow = "0.16"
+glutin = "0.32"
+glutin-winit = "0.5"
+farol-core.workspace = true
+farol-codec.workspace = true
+farol-net.workspace = true
+farol-wss.workspace = true
+getrandom.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

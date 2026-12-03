@@ -102,8 +102,46 @@ pub fn begin(session: SessionId) -> Generation {
     Generation { counter, mine }
 }
 
+/// Tamanho do ultimo quadro enviado por sessao: a entrada do controlador
+/// chega em pixels desse quadro (que pode ter sido reduzido).
+fn frame_sizes() -> &'static Mutex<std::collections::HashMap<SessionId, (u32, u32)>> {
+    static S: OnceLock<Mutex<std::collections::HashMap<SessionId, (u32, u32)>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Registra o tamanho do quadro enviado.
+pub fn note_frame_size(session: SessionId, width: u32, height: u32) {
+    frame_sizes()
+        .lock()
+        .expect("mutex de tamanhos")
+        .insert(session, (width, height));
+}
+
+/// Tamanho do ultimo quadro enviado a sessao.
+pub fn frame_size(session: SessionId) -> Option<(u32, u32)> {
+    frame_sizes()
+        .lock()
+        .expect("mutex de tamanhos")
+        .get(&session)
+        .copied()
+}
+
+/// Pixel do quadro -> coordenada da tela do host (proporcional; vale para
+/// quadro reduzido e para escala de DPI, ja que o quadro cobre o monitor).
+pub fn frame_to_screen(x: i32, y: i32, frame: (u32, u32), screen: (i32, i32)) -> (i32, i32) {
+    let (fw, fh) = (i64::from(frame.0.max(1)), i64::from(frame.1.max(1)));
+    let (sw, sh) = (i64::from(screen.0.max(1)), i64::from(screen.1.max(1)));
+    let x = (i64::from(x).clamp(0, fw - 1) * sw / fw).clamp(0, sw - 1);
+    let y = (i64::from(y).clamp(0, fh - 1) * sh / fh).clamp(0, sh - 1);
+    (x as i32, y as i32)
+}
+
 /// Encerra o pipeline da sessao (fim de sessao).
 pub fn stop(session: SessionId) {
+    frame_sizes()
+        .lock()
+        .expect("mutex de tamanhos")
+        .remove(&session);
     if let Some(c) = generations()
         .lock()
         .expect("mutex de geracoes")
@@ -230,6 +268,36 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entrada_do_quadro_para_a_tela() {
+        // mesmo tamanho: identidade
+        assert_eq!(
+            frame_to_screen(100, 50, (1920, 1080), (1920, 1080)),
+            (100, 50)
+        );
+        // quadro bruto reduzido 4x
+        assert_eq!(
+            frame_to_screen(240, 135, (480, 270), (1920, 1080)),
+            (960, 540)
+        );
+        // DPI 150%: tela logica menor que o quadro fisico
+        assert_eq!(
+            frame_to_screen(1920, 1080, (2880, 1620), (1920, 1080)),
+            (1280, 720)
+        );
+        // fora do quadro e limitado a borda
+        assert_eq!(
+            frame_to_screen(-5, 99_999, (100, 100), (200, 200)),
+            (0, 198)
+        );
+        let s = farol_core::ids::new_session_id();
+        assert_eq!(frame_size(s), None);
+        note_frame_size(s, 640, 360);
+        assert_eq!(frame_size(s), Some((640, 360)));
+        stop(s);
+        assert_eq!(frame_size(s), None);
+    }
 
     fn collect(mut rx: mpsc::Receiver<MediaEvent>) -> (Option<SessionMessage>, Vec<EncodedFrame>) {
         let mut info = None;

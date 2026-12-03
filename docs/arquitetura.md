@@ -10,7 +10,10 @@ Quatro componentes, todos MIT:
    quadro de avisos e servico de atualizacao.
 3. **`farol-agent`** — roda no host controlado. Captura tela, injeta entrada,
    serve arquivos, mantem a identidade do dispositivo.
-4. **`farol-client`** — controlador. Abre a sessao e mostra a tela remota.
+4. **`farol-client`** — controlador em linha de comando (CLI/headless).
+5. **`farol-gui`** — cliente grafico (egui + glow) e dialogo de aceite do host.
+   - Usa os mesmos crates de nucleo (`farol-core`, `farol-codec`, `farol-net`, `farol-wss`) e o mesmo diretorio de identidade do `farol-client`.
+   - O agente nao depende do crate: so executa o binario `farol-gui consent` como processo filho.
 
 ## Fluxo de uma sessao
 
@@ -53,8 +56,26 @@ relay, ele encaminha pacotes criptografados ponta a ponta: nao tem as chaves.
   (chunks + `FileAck` + SHA-256) e quadro de avisos com anti-rollback.
 - **Entregue na Fase 2 (Windows):** captura DXGI/GDI e H.264 (OpenH264) dentro da
   sessao cifrada; captura Linux (wlr-screencopy/X11) so compilada.
-- **Pendente:** injecao de entrada testada, codecs por hardware/VP9, GUI e
+- **GUI etapa 1:** cliente grafico e aceite no host ([gui.md](gui.md)).
+- **Pendente:** injecao de entrada no Linux, codecs por hardware/VP9, GUI etapa 2 e
   instaladores.
+
+## GUI
+
+```mermaid
+flowchart LR
+    UI[thread da janela<br/>egui] -- Command --> M[motor<br/>tokio + quinn]
+    M -- EngineEvent --> UI
+    M -- quadro cifrado --> D[thread de decodificacao]
+    D -- ultimo quadro RGBA --> UI
+    AG[farol-agent] -- processo filho --> CS[farol-gui consent]
+    CS -- accept/reject/timeout --> AG
+```
+
+- O motor roda em thread propria; a janela nunca bloqueia na rede. Cancelar e imediato.
+- Quadros: so o mais recente e mostrado (sem fila crescente).
+- Entrada em ordem, com confirmacao do host; movimentos seguidos sao agrupados.
+- O motor faz o mesmo handshake do `farol-client`: TOFU, troca de chaves hibrida, P2P opcional e WSS.
 
 ## Plataformas
 
@@ -88,4 +109,5 @@ rollback. Nenhuma atualizacao e aceita sem assinatura valida.
 | Rust | memoria segura, binario unico, bom suporte a async e a captura nativa |
 | QUIC | TLS 1.3 e streams independentes |
 | Escrito do zero | requisito MIT; RustDesk e AGPL |
+| egui + egui_glow sem eframe | MIT/Apache, Rust puro; o eframe puxa clipboard BSL-1.0 e as fontes embutidas OFL/UFL |
 | JSON no controle, binario na midia | controle legivel e versionado; `relay` e fragmentos de midia em formato binario proprio (v3) porque o JSON expandia o bitstream ~10x |
