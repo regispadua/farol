@@ -85,6 +85,10 @@ GUI, etapa 1 (ver [docs/gui.md](docs/gui.md)):
 
 Validado com testes de estado, testes offscreen, E2E contra servidor e agente reais e uso manual no Windows 11. Nao foi executada no Linux.
 
+- **Manual do usuario:** [docs/manual-usuario.md](docs/manual-usuario.md) — passo a passo
+  de uso, cenarios, recursos da GUI, Wake-on-LAN e solucao de problemas. Inclui o manual no
+  pacote da pre-beta.
+
 O que **nao** esta implementado: VP9 e codecs por hardware, captura Wayland via
 portal (GNOME/KDE), injecao de entrada no Linux, telas da segunda etapa da GUI (botoes de
 privacidade/gravacao, player `.frec`, Wake-on-LAN, chat/arquivos/clipboard na tela) e
