@@ -46,7 +46,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
-hmac = "0.12"
+hmac = "0.13"
 sha1 = "0.10"
 subtle = "2"
 farol-wss = { path = "crates/farol-wss", version = "0.1.0" }
