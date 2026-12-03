@@ -157,6 +157,7 @@ video: 10 quadro(s) recebido(s), 10 decodificado(s), 0 erro(s), 70219 bytes (118
   monitor, multi-monitor na sessao (hoje um monitor por `--monitor`).
 - Desempenho: stream QUIC continuo por pipeline (hoje um stream por fragmento) e
   datagramas para quadros descartaveis; o formato binario ja esta entregue.
-- Player de gravacoes `.frec` na GUI (hoje: verificacao e exportacao `.h264` pela CLI).
+- Player de gravacoes `.frec` na GUI (hoje: verificacao e exportacao `.h264` pela CLI; o
+  motor da GUI recebe os eventos da gravacao, a UI do player fica para a etapa 2 da GUI).
 - Janela do controlador (GUI) e ajuste de qualidade adaptativo.
 - Captura e injecao de audio reais (hoje um bloco de teste).

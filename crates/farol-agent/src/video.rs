@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use farol_capture::{Backend, CaptureOptions, Frame};
+use farol_capture::{Backend, CaptureOptions, Frame, MonitorDesc};
 use farol_codec::{EncodedFrame, EncoderSettings};
 use farol_core::ids::SessionId;
-use farol_core::session_proto::{SessionMessage, VideoCodec};
+use farol_core::session_proto::{MonitorInfo, SessionMessage, VideoCodec};
 use tokio::sync::mpsc;
 
 /// Configuracao de midia do agente (flags de linha de comando).
@@ -45,6 +45,15 @@ fn settings() -> MediaSettings {
 pub enum MediaEvent {
     /// O que foi aberto (enviar ao controlador antes dos quadros).
     Info(SessionMessage),
+    /// Monitores do host e o escolhido (antes do `Info`).
+    Monitors {
+        /// Lista para o controlador.
+        list: Vec<MonitorInfo>,
+        /// Monitor capturado.
+        active: u32,
+        /// Descricao do capturado (posicao na area de trabalho).
+        desc: Option<MonitorDesc>,
+    },
     /// Quadro codificado.
     Frame(EncodedFrame),
     /// Falha que encerra o pipeline.
@@ -62,6 +71,52 @@ pub struct VideoRequest {
     pub bitrate_kbps: u32,
     /// Quadros (0 = continuo).
     pub frames: u32,
+    /// Monitor pedido (`None` = `--monitor` do agente).
+    pub monitor: Option<u32>,
+}
+
+/// Escolhe o monitor: o pedido, se existe; senao o padrao do agente (com aviso).
+pub fn resolve_monitor(
+    requested: Option<u32>,
+    default: u32,
+    list: &[MonitorDesc],
+) -> (u32, Option<String>) {
+    match requested {
+        None => (default, None),
+        Some(m) if list.is_empty() || list.iter().any(|d| d.index == m) => (m, None),
+        Some(m) => (
+            default,
+            Some(format!(
+                "monitor {m} nao existe no host ({} disponivel(is)); usando {default}",
+                list.len()
+            )),
+        ),
+    }
+}
+
+/// Monitores atuais (para o pedido `MonitorList` do controlador).
+pub fn monitor_list(headless: bool) -> Vec<MonitorInfo> {
+    let backend = if headless {
+        Backend::Synthetic
+    } else {
+        settings().capture
+    };
+    farol_capture::list_monitors(backend, CaptureOptions::default().synthetic_size)
+        .map(|l| l.iter().map(monitor_info).collect())
+        .unwrap_or_default()
+}
+
+/// Converte para o formato do protocolo.
+pub fn monitor_info(d: &MonitorDesc) -> MonitorInfo {
+    MonitorInfo {
+        id: d.index,
+        name: d.name.clone(),
+        width: d.width,
+        height: d.height,
+        primary: d.primary,
+        x: d.x,
+        y: d.y,
+    }
 }
 
 /// Duracao maxima do modo continuo (`frames = 0`): o controlador renova
@@ -109,6 +164,33 @@ fn frame_sizes() -> &'static Mutex<std::collections::HashMap<SessionId, (u32, u3
     S.get_or_init(Default::default)
 }
 
+fn active_monitors() -> &'static Mutex<std::collections::HashMap<SessionId, MonitorDesc>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<SessionId, MonitorDesc>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Registra o monitor capturado na sessao (a entrada vai para ele).
+pub fn note_monitor(session: SessionId, desc: Option<MonitorDesc>) {
+    let mut m = active_monitors().lock().expect("mutex de monitores");
+    match desc {
+        Some(d) => {
+            m.insert(session, d);
+        }
+        None => {
+            m.remove(&session);
+        }
+    }
+}
+
+/// Monitor capturado na sessao.
+pub fn active_monitor(session: SessionId) -> Option<MonitorDesc> {
+    active_monitors()
+        .lock()
+        .expect("mutex de monitores")
+        .get(&session)
+        .cloned()
+}
+
 /// Registra o tamanho do quadro enviado.
 pub fn note_frame_size(session: SessionId, width: u32, height: u32) {
     frame_sizes()
@@ -138,6 +220,7 @@ pub fn frame_to_screen(x: i32, y: i32, frame: (u32, u32), screen: (i32, i32)) ->
 
 /// Encerra o pipeline da sessao (fim de sessao).
 pub fn stop(session: SessionId) {
+    note_monitor(session, None);
     frame_sizes()
         .lock()
         .expect("mutex de tamanhos")
@@ -173,14 +256,34 @@ fn run(
     generation: Generation,
     tx: mpsc::Sender<MediaEvent>,
 ) {
+    let backend = if headless {
+        Backend::Synthetic
+    } else {
+        cfg.capture
+    };
+    let synthetic_size = CaptureOptions::default().synthetic_size;
+    let mut extra_notes = Vec::new();
+    let monitors = match farol_capture::list_monitors(backend, synthetic_size) {
+        Ok(l) => l,
+        Err(e) => {
+            extra_notes.push(format!("lista de monitores: {e:#}"));
+            Vec::new()
+        }
+    };
+    let (monitor, note) = resolve_monitor(req.monitor, cfg.monitor, &monitors);
+    extra_notes.extend(note);
+    let event = MediaEvent::Monitors {
+        list: monitors.iter().map(monitor_info).collect(),
+        active: monitor,
+        desc: monitors.iter().find(|d| d.index == monitor).cloned(),
+    };
+    if tx.blocking_send(event).is_err() {
+        return;
+    }
     let options = CaptureOptions {
-        backend: if headless {
-            Backend::Synthetic
-        } else {
-            cfg.capture
-        },
-        monitor: cfg.monitor,
-        ..CaptureOptions::default()
+        backend,
+        monitor,
+        synthetic_size,
     };
     let opened = match farol_capture::open(&options) {
         Ok(o) => o,
@@ -203,7 +306,7 @@ fn run(
     let mut encoder = selection.encoder;
     let info = SessionMessage::MediaInfo {
         capture: capturer.describe(),
-        capture_notes: opened.notes,
+        capture_notes: opened.notes.into_iter().chain(extra_notes).collect(),
         encoder: encoder.describe(),
         codec: encoder.codec(),
         fallback: selection.fallback,
@@ -307,6 +410,7 @@ mod tests {
                 MediaEvent::Info(m) => info = Some(m),
                 MediaEvent::Frame(f) => frames.push(f),
                 MediaEvent::Error(e) => panic!("erro no pipeline: {e}"),
+                MediaEvent::Monitors { .. } => {}
             }
         }
         (info, frames)
@@ -321,6 +425,7 @@ mod tests {
                 max_fps: 60,
                 bitrate_kbps: 20_000,
                 frames: 4,
+                monitor: None,
             },
             true,
             begin(session),
@@ -349,6 +454,52 @@ mod tests {
     }
 
     #[test]
+    fn monitor_pedido_e_resolvido_e_anunciado() {
+        let list = farol_capture::synthetic_monitors((1280, 720));
+        assert_eq!(resolve_monitor(None, 0, &list), (0, None));
+        assert_eq!(resolve_monitor(Some(1), 0, &list), (1, None));
+        let (m, note) = resolve_monitor(Some(7), 0, &list);
+        assert_eq!(m, 0);
+        assert!(note.unwrap().contains("monitor 7 nao existe"));
+        // sem lista (Linux): confia no pedido
+        assert_eq!(resolve_monitor(Some(2), 0, &[]), (2, None));
+        assert_eq!(monitor_info(&list[1]).x, 1280);
+
+        let session = farol_core::ids::new_session_id();
+        let mut rx = start(
+            VideoRequest {
+                codec: VideoCodec::H264,
+                max_fps: 60,
+                bitrate_kbps: 8000,
+                frames: 1,
+                monitor: Some(1),
+            },
+            true,
+            begin(session),
+        );
+        let mut seen_list = false;
+        let mut size = None;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                MediaEvent::Monitors { list, active, desc } => {
+                    assert_eq!(list.len(), 2);
+                    assert_eq!(active, 1);
+                    assert_eq!(desc.unwrap().width, 1024);
+                    seen_list = true;
+                }
+                MediaEvent::Frame(f) => size = Some((f.width, f.height)),
+                MediaEvent::Error(e) => panic!("{e}"),
+                MediaEvent::Info(_) => assert!(seen_list, "lista antes do MediaInfo"),
+            }
+        }
+        assert_eq!(size, Some((1024, 768)));
+        note_monitor(session, Some(list[1].clone()));
+        assert_eq!(active_monitor(session).unwrap().index, 1);
+        stop(session);
+        assert!(active_monitor(session).is_none());
+    }
+
+    #[test]
     fn nova_geracao_encerra_pipeline_continuo() {
         let session = farol_core::ids::new_session_id();
         let mut rx = start(
@@ -357,6 +508,7 @@ mod tests {
                 max_fps: 60,
                 bitrate_kbps: 1000,
                 frames: 0,
+                monitor: None,
             },
             true,
             begin(session),

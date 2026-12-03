@@ -574,6 +574,19 @@ pub enum AuditEvent {
         /// SHA-256 em hex.
         sha256: String,
     },
+    /// Arquivo da pasta compartilhada do host enviado ao controlador.
+    FileSent {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// Nome do arquivo.
+        name: String,
+        /// Tamanho em bytes.
+        size: u64,
+        /// SHA-256 em hex.
+        sha256: String,
+    },
     /// Modo privacidade ligado/desligado no host (Fase 6).
     PrivacyChanged {
         /// Sessao.

@@ -45,7 +45,27 @@ pub struct MonitorInfo {
     pub height: u32,
     /// Se e o monitor principal.
     pub primary: bool,
+    /// Posicao X na area de trabalho do host (pixels fisicos).
+    #[serde(default)]
+    pub x: i32,
+    /// Posicao Y na area de trabalho do host (pixels fisicos).
+    #[serde(default)]
+    pub y: i32,
 }
+
+/// Arquivo oferecido pela pasta compartilhada do host (`--share-dir`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFile {
+    /// Nome (sem diretorio).
+    pub name: String,
+    /// Tamanho em bytes.
+    pub size: u64,
+}
+
+/// Maior arquivo que o host envia da pasta compartilhada.
+pub const SHARED_FILE_MAX: u64 = 64 * 1024 * 1024;
+/// Maximo de entradas listadas da pasta compartilhada.
+pub const SHARED_LIST_MAX: usize = 500;
 
 /// Botao do mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +162,8 @@ fn default_privacy_lease() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionMessage {
-    /// Lista de monitores do host.
+    /// Lista de monitores do host. O controlador manda a lista vazia para
+    /// pedir; o host responde com os monitores (e reenvia ao iniciar o video).
     MonitorList {
         /// Monitores disponiveis.
         monitors: Vec<MonitorInfo>,
@@ -159,6 +180,9 @@ pub enum SessionMessage {
         /// `QualityConfig`). Ausente = 1 (compativel com clientes antigos).
         #[serde(default = "default_frames")]
         frames: u32,
+        /// Monitor a capturar (`MonitorInfo::id`); ausente = padrao do host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<u32>,
     },
     /// Resposta do host ao `QualityConfig`: o que esta sendo de fato usado.
     MediaInfo {
@@ -262,6 +286,23 @@ pub enum SessionMessage {
         offset: u64,
         /// Dados do bloco.
         data: Vec<u8>,
+    },
+    /// Controlador pede a lista da pasta compartilhada do host (exige `files`).
+    FileListRequest,
+    /// Resposta: arquivos disponiveis (vazio + `detail` quando nao ha pasta).
+    FileList {
+        /// Arquivos.
+        files: Vec<SharedFile>,
+        /// Observacao legivel.
+        #[serde(default)]
+        detail: String,
+    },
+    /// Controlador pede um arquivo da lista; o host responde com
+    /// `FileOffer` + `FileChunk` (o controlador confirma com `FileAck`) ou
+    /// `FileList` com o motivo da recusa.
+    FileRequest {
+        /// Nome exatamente como listado.
+        name: String,
     },
     /// Confirmacao de recebimento ate `offset` (Fase 3).
     FileAck {
@@ -505,6 +546,7 @@ pub struct FileReceiver {
     /// SHA-256 esperado do arquivo completo.
     pub sha256: [u8; 32],
     parts: std::collections::BTreeMap<u64, Vec<u8>>,
+    contiguous: u64,
 }
 
 impl FileReceiver {
@@ -516,6 +558,7 @@ impl FileReceiver {
             size,
             sha256,
             parts: std::collections::BTreeMap::new(),
+            contiguous: 0,
         }
     }
 
@@ -528,19 +571,44 @@ impl FileReceiver {
             return None;
         }
         self.parts.insert(offset, data);
-        Some(self.next_offset())
+        self.advance();
+        Some(self.contiguous)
+    }
+
+    /// Avanca o offset contiguo (caso comum: bloco que comeca exatamente nele,
+    /// sem varrer o mapa inteiro a cada bloco).
+    fn advance(&mut self) {
+        loop {
+            if let Some(d) = self.parts.get(&self.contiguous) {
+                if d.is_empty() {
+                    break;
+                }
+                self.contiguous += d.len() as u64;
+                continue;
+            }
+            // blocos sobrepostos ou desalinhados: varredura completa
+            let end = self
+                .parts
+                .range(..self.contiguous)
+                .map(|(&o, d)| o + d.len() as u64)
+                .max()
+                .unwrap_or(0);
+            if end > self.contiguous {
+                self.contiguous = end;
+            } else {
+                break;
+            }
+        }
     }
 
     /// Proximo offset contiguo esperado.
     pub fn next_offset(&self) -> u64 {
-        let mut offset = 0u64;
-        for (&off, data) in &self.parts {
-            if off > offset {
-                break;
-            }
-            offset = offset.max(off + data.len() as u64);
-        }
-        offset
+        self.contiguous
+    }
+
+    /// Todos os bytes chegaram (falta conferir o SHA-256 com [`Self::finish`])?
+    pub fn complete(&self) -> bool {
+        self.contiguous >= self.size
     }
 
     /// Reassembla arquivo, verifica `size` + SHA-256 contiguo.
@@ -618,6 +686,26 @@ mod tests {
     }
 
     #[test]
+    fn arquivo_fora_de_ordem_remonta_e_confere_hash() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let mut r = FileReceiver::new(1, "x".into(), data.len() as u64, sha256_bytes(&data));
+        let chunks: Vec<_> = data.chunks(CHUNK_DATA_MAX).enumerate().collect();
+        // ultimo, primeiro, meio
+        assert_eq!(r.push_chunk(8192, chunks[2].1.to_vec()), Some(0));
+        assert_eq!(r.push_chunk(0, chunks[0].1.to_vec()), Some(4096));
+        assert!(!r.complete());
+        assert_eq!(r.push_chunk(4096, chunks[1].1.to_vec()), Some(10_000));
+        assert!(r.complete());
+        assert_eq!(r.finish().unwrap(), data);
+        // hash errado: completo mas recusado
+        let mut bad = FileReceiver::new(2, "y".into(), 3, [0u8; 32]);
+        bad.push_chunk(0, vec![1, 2, 3]);
+        assert!(bad.complete() && bad.finish().is_none());
+        // bloco alem do tamanho e recusado
+        assert_eq!(bad.push_chunk(2, vec![9, 9]), None);
+    }
+
+    #[test]
     fn audio_chunk_ida_e_volta() {
         let audio = SessionMessage::AudioChunk {
             stream_id: 7,
@@ -659,11 +747,61 @@ mod tests {
     }
 
     #[test]
+    fn monitores_e_pasta_compartilhada_ida_e_volta() {
+        let msgs = [
+            SessionMessage::MonitorList { monitors: vec![] },
+            SessionMessage::MonitorList {
+                monitors: vec![MonitorInfo {
+                    id: 1,
+                    name: "DISPLAY2".into(),
+                    width: 1024,
+                    height: 768,
+                    primary: false,
+                    x: 1920,
+                    y: 0,
+                }],
+            },
+            SessionMessage::QualityConfig {
+                max_fps: 30,
+                bitrate_kbps: 4000,
+                codec: VideoCodec::H264,
+                frames: 0,
+                monitor: Some(1),
+            },
+            SessionMessage::FileListRequest,
+            SessionMessage::FileList {
+                files: vec![SharedFile {
+                    name: "a.txt".into(),
+                    size: 3,
+                }],
+                detail: String::new(),
+            },
+            SessionMessage::FileRequest {
+                name: "a.txt".into(),
+            },
+        ];
+        for m in msgs {
+            assert_eq!(SessionMessage::decode(&m.encode().unwrap()).unwrap(), m);
+        }
+        // monitor antigo (sem x/y) continua valido
+        let antigo = br#"{"type":"monitor_list","monitors":[{"id":0,"name":"m","width":10,"height":10,"primary":true}]}"#;
+        assert!(matches!(
+            SessionMessage::decode(antigo).unwrap(),
+            SessionMessage::MonitorList { monitors } if monitors[0].x == 0
+        ));
+    }
+
+    #[test]
     fn quality_config_sem_frames_vale_um_e_media_info_ida_e_volta() {
         let antigo =
             br#"{"type":"quality_config","max_fps":30,"bitrate_kbps":2000,"codec":"raw_bgra"}"#;
         match SessionMessage::decode(antigo).unwrap() {
-            SessionMessage::QualityConfig { frames, .. } => assert_eq!(frames, 1),
+            SessionMessage::QualityConfig {
+                frames, monitor, ..
+            } => {
+                assert_eq!(frames, 1);
+                assert_eq!(monitor, None);
+            }
             other => panic!("inesperado: {other:?}"),
         }
         let info = SessionMessage::MediaInfo {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use farol_core::protocol::Permissions;
 use farol_core::session_proto::{InputKind, MouseButton, VideoCodec};
 use farol_gui::engine::{Command as Cmd, ConnectParams, Engine, EngineEvent, PathKind};
 
@@ -146,6 +147,10 @@ fn params(addr: &str, base: &Path, target: &str) -> ConnectParams {
         fps: 15,
         bitrate_kbps: 4000,
         openh264_lib: None,
+        permissions: Permissions::FULL,
+        video: true,
+        monitor: None,
+        wake: None,
     }
 }
 

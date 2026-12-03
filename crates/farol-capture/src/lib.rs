@@ -119,6 +119,67 @@ impl FromStr for Backend {
     }
 }
 
+/// Monitor do host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDesc {
+    /// Indice usado em [`CaptureOptions::monitor`].
+    pub index: u32,
+    /// Nome do sistema (ex.: `\.\DISPLAY1`).
+    pub name: String,
+    /// Posicao X na area de trabalho (pixels fisicos).
+    pub x: i32,
+    /// Posicao Y na area de trabalho (pixels fisicos).
+    pub y: i32,
+    /// Largura.
+    pub width: u32,
+    /// Altura.
+    pub height: u32,
+    /// Monitor principal (origem 0,0).
+    pub primary: bool,
+}
+
+/// Tamanho da fonte sintetica do monitor `index` (o segundo monitor sintetico
+/// tem outro tamanho para os testes verem a troca).
+pub fn synthetic_size_for(base: (u32, u32), index: u32) -> (u32, u32) {
+    if index == 0 { base } else { (1024, 768) }
+}
+
+/// Monitores sinteticos (dois, lado a lado) para testes sem tela.
+pub fn synthetic_monitors(base: (u32, u32)) -> Vec<MonitorDesc> {
+    (0..2)
+        .map(|i| {
+            let (w, h) = synthetic_size_for(base, i);
+            MonitorDesc {
+                index: i,
+                name: format!("sintetico {i}"),
+                x: if i == 0 { 0 } else { base.0 as i32 },
+                y: 0,
+                width: w,
+                height: h,
+                primary: i == 0,
+            }
+        })
+        .collect()
+}
+
+/// Lista os monitores que o backend pode capturar.
+///
+/// Windows: saidas DXGI (mesma ordem de `--monitor`). Sintetico: dois
+/// monitores de teste. Linux: enumeracao ainda nao implementada (erro).
+pub fn list_monitors(backend: Backend, synthetic_size: (u32, u32)) -> Result<Vec<MonitorDesc>> {
+    if backend == Backend::Synthetic {
+        return Ok(synthetic_monitors(synthetic_size));
+    }
+    #[cfg(windows)]
+    {
+        win::list_outputs()
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("enumeracao de monitores ainda nao implementada nesta plataforma")
+    }
+}
+
 /// Opcoes de abertura.
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
@@ -212,7 +273,7 @@ fn open_dxgi_checked(
 fn open_one(backend: Backend, options: &CaptureOptions) -> Result<Box<dyn Capturer>> {
     match backend {
         Backend::Synthetic => {
-            let (w, h) = options.synthetic_size;
+            let (w, h) = synthetic_size_for(options.synthetic_size, options.monitor);
             Ok(Box::new(SyntheticCapturer::new(w, h)))
         }
         #[cfg(windows)]
@@ -320,6 +381,33 @@ mod tests {
         assert_eq!("sintetica".parse::<Backend>().unwrap(), Backend::Synthetic);
         assert!("vnc".parse::<Backend>().is_err());
         assert_eq!(Backend::WlrScreencopy.to_string(), "wlr-screencopy");
+    }
+
+    #[test]
+    fn monitores_sinteticos_e_tamanho_por_monitor() {
+        let list = list_monitors(Backend::Synthetic, (1280, 720)).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].primary && !list[1].primary);
+        assert_eq!(
+            (list[1].x, list[1].width, list[1].height),
+            (1280, 1024, 768)
+        );
+        let mut cap = open(&CaptureOptions {
+            backend: Backend::Synthetic,
+            monitor: 1,
+            ..CaptureOptions::default()
+        })
+        .unwrap()
+        .capturer;
+        let f = cap.capture(Duration::ZERO).unwrap().unwrap();
+        assert_eq!((f.width, f.height), (1024, 768));
+        // Windows real: a lista (se houver monitor) segue a ordem do DXGI
+        #[cfg(windows)]
+        if let Ok(real) = list_monitors(Backend::Auto, (1280, 720)) {
+            for (i, m) in real.iter().enumerate() {
+                assert_eq!(m.index, i as u32);
+            }
+        }
     }
 
     #[test]

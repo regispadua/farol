@@ -89,7 +89,13 @@ farol-gui consent --session <id> --peer <ID> --fingerprint <fp> --permissions <l
   (aceitar, recusar, prazo e programa ausente).
   Em build de depuracao, `FAROL_GUI_TEST_CONSENT` simula a resposta.
 
-## Segunda etapa da GUI (pendente)
+## Segunda etapa da GUI (em andamento)
+
+- [x] Motor (arol-gui::engine + state::Flow): privacidade, gravacao, chat, arquivos,
+      monitores e Wake-on-LAN agora vao do motor (Command) ate o estado da GUI
+      (EngineEvent) ate Flow::on_event/SessionView; testes unitarios novos cobrem os
+      eventos.
+- [ ] Botoes de modo privacidade e gravacao na barra da sessao (o backend ja existe).
 
 - Botoes de privacidade e gravacao na barra da sessao (o backend ja existe).
 - Player de gravacoes `.frec` com verificacao do selo.

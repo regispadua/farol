@@ -9,6 +9,7 @@ mod linux_media;
 #[allow(dead_code)]
 mod media;
 mod privacy;
+mod share;
 mod video;
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
@@ -65,6 +66,11 @@ struct Args {
     /// Monitor capturado (indice).
     #[arg(long, default_value_t = 0)]
     monitor: u32,
+
+    /// Pasta cujos arquivos o controlador pode listar e baixar (permissao
+    /// `files`). Sem ela, nenhum arquivo do host e oferecido.
+    #[arg(long)]
+    share_dir: Option<PathBuf>,
 
     /// Binario OpenH264 da Cisco (cobre a licenca de patentes do H.264); sem
     /// ele usa o OpenH264 compilado do codigo-fonte.
@@ -276,6 +282,7 @@ async fn main() -> Result<()> {
 
     if args.register {
         privacy::configure(args.privacy_block_input);
+        share::configure(args.share_dir.clone());
         let _ = CONSENT.set(consent::ConsentSettings {
             program: args.consent_ui.clone().or_else(consent::default_program),
             timeout: std::time::Duration::from_secs(args.consent_timeout_secs),
@@ -739,11 +746,28 @@ async fn stream_video(
     let mut frame_id = 0u64;
     let mut bytes = 0usize;
     let mut audio_sent = false;
+    let mut monitor_id = 0u32;
     while let Some(event) = rx.recv().await {
         if !generation.current() {
             break;
         }
         match event {
+            video::MediaEvent::Monitors { list, active, desc } => {
+                monitor_id = active;
+                video::note_monitor(session, desc);
+                println!(
+                    "midia: sessao={session} monitor {active} de {} disponivel(is)",
+                    list.len()
+                );
+                send_to_session(
+                    conn,
+                    device,
+                    session,
+                    sessions,
+                    &farol_core::session_proto::SessionMessage::MonitorList { monitors: list },
+                )
+                .await?;
+            }
             video::MediaEvent::Info(info) => {
                 if let farol_core::session_proto::SessionMessage::MediaInfo {
                     capture,
@@ -787,7 +811,7 @@ async fn stream_video(
             video::MediaEvent::Frame(f) => {
                 video::note_frame_size(session, f.width, f.height);
                 let chunks = farol_core::session_proto::fragment_video_frame(
-                    frame_id, 0, f.width, f.height, f.codec, f.keyframe, &f.data,
+                    frame_id, monitor_id, f.width, f.height, f.codec, f.keyframe, &f.data,
                 );
                 frame_id += 1;
                 bytes += f.data.len();
@@ -852,6 +876,66 @@ async fn send_to_session(
     if let Some(cipher) = sessions.read().await.get(&session) {
         send_session_message(conn, device, session, cipher, 1, msg).await?;
     }
+    Ok(())
+}
+
+/// Envia um arquivo da pasta compartilhada: `FileOffer` e depois os blocos,
+/// com ate `FILE_WINDOW` streams em voo (o controlador remonta por offset e
+/// confere o SHA-256 no fim).
+async fn send_shared_file(
+    conn: &quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    session: farol_core::ids::SessionId,
+    sessions: &Ciphers,
+    transfer_id: u64,
+    name: &str,
+    data: &[u8],
+) -> Result<()> {
+    use farol_core::session_proto::{CHUNK_DATA_MAX, SessionMessage};
+    const FILE_WINDOW: usize = 32;
+    let offer = SessionMessage::FileOffer {
+        transfer_id,
+        name: name.to_string(),
+        size: data.len() as u64,
+        sha256: farol_core::ops::sha256_bytes(data),
+    };
+    send_to_session(conn, device, session, sessions, &offer).await?;
+    let mut pending = tokio::task::JoinSet::new();
+    for (i, part) in data.chunks(CHUNK_DATA_MAX).enumerate() {
+        let msg = SessionMessage::FileChunk {
+            transfer_id,
+            offset: (i * CHUNK_DATA_MAX) as u64,
+            data: part.to_vec(),
+        };
+        let encoded = msg.encode()?;
+        let (relay_seq, payload) = {
+            let guard = sessions.read().await;
+            let Some(cipher) = guard.get(&session) else {
+                return Ok(());
+            };
+            cipher.encrypt_next(&encoded)?
+        };
+        let env = Envelope::new(Message::Relay {
+            session,
+            from: device,
+            seq: relay_seq,
+            payload,
+        });
+        let (mut s, mut r) = session_conn(conn, session)
+            .open_bi()
+            .await
+            .context("conexao perdida durante o envio do arquivo")?;
+        write_envelope(&mut s, &env).await?;
+        let _ = s.finish();
+        pending.spawn(async move {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), r.read_to_end(256)).await;
+        });
+        while pending.len() >= FILE_WINDOW {
+            pending.join_next().await;
+        }
+    }
+    while pending.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -1499,8 +1583,22 @@ async fn handle_server_stream(
                         permissions: access.permissions,
                         requires_auth: !authenticated,
                     });
+                    let granted = access.permissions;
                     ctx.sessions.write().await.insert(session, access);
                     if authenticated {
+                        // informa as permissoes efetivas (pedido x --grant) ao controlador
+                        send_to_session(
+                            conn,
+                            device,
+                            session,
+                            sessions,
+                            &farol_core::session_proto::SessionMessage::AccessResult {
+                                granted: true,
+                                permissions: granted,
+                                reason: String::new(),
+                            },
+                        )
+                        .await?;
                         send_notice_and_update(conn, device, session, sessions, &notice_identity)
                             .await?;
                     } else {
@@ -1560,6 +1658,7 @@ async fn handle_server_stream(
                         max_fps,
                         bitrate_kbps,
                         frames,
+                        monitor,
                     } => {
                         // libera o controlador ja; os quadros vem em streams proprios
                         send.finish().ok();
@@ -1574,9 +1673,109 @@ async fn handle_server_stream(
                                 max_fps,
                                 bitrate_kbps,
                                 frames,
+                                monitor,
                             },
                         )
                         .await?;
+                    }
+                    farol_core::session_proto::SessionMessage::MonitorList { .. } => {
+                        // pedido do controlador: responde com os monitores atuais
+                        let list =
+                            tokio::task::spawn_blocking(move || video::monitor_list(headless))
+                                .await
+                                .unwrap_or_default();
+                        send_to_session(
+                            conn,
+                            device,
+                            session,
+                            sessions,
+                            &farol_core::session_proto::SessionMessage::MonitorList {
+                                monitors: list,
+                            },
+                        )
+                        .await?;
+                    }
+                    farol_core::session_proto::SessionMessage::FileListRequest => {
+                        let reply = match share::dir() {
+                            None => farol_core::session_proto::SessionMessage::FileList {
+                                files: Vec::new(),
+                                detail: "o host nao compartilha arquivos (--share-dir)".into(),
+                            },
+                            Some(dir) => match share::list(dir) {
+                                Ok((files, detail)) => {
+                                    farol_core::session_proto::SessionMessage::FileList {
+                                        files,
+                                        detail,
+                                    }
+                                }
+                                Err(e) => farol_core::session_proto::SessionMessage::FileList {
+                                    files: Vec::new(),
+                                    detail: format!("falha ao listar a pasta: {e:#}"),
+                                },
+                            },
+                        };
+                        send_to_session(conn, device, session, sessions, &reply).await?;
+                    }
+                    farol_core::session_proto::SessionMessage::FileRequest { name } => {
+                        // libera o controlador antes de mandar os blocos
+                        send.finish().ok();
+                        let read = match share::dir() {
+                            None => Err(anyhow::anyhow!(
+                                "o host nao compartilha arquivos (--share-dir)"
+                            )),
+                            Some(dir) => {
+                                let dir = dir.to_path_buf();
+                                let n = name.clone();
+                                tokio::task::spawn_blocking(move || share::read(&dir, &n))
+                                    .await
+                                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                            }
+                        };
+                        match read {
+                            Ok(data) => {
+                                let mut id = [0u8; 8];
+                                getrandom::fill(&mut id).ok();
+                                let transfer_id = u64::from_be_bytes(id);
+                                println!(
+                                    "arquivo pedido: sessao={session} {name} ({} bytes)",
+                                    data.len()
+                                );
+                                send_shared_file(
+                                    conn,
+                                    device,
+                                    session,
+                                    sessions,
+                                    transfer_id,
+                                    &name,
+                                    &data,
+                                )
+                                .await?;
+                                ctx.audit(farol_core::access::AuditEvent::FileSent {
+                                    session: session.to_string(),
+                                    peer: session_peer(ctx, session).await,
+                                    name: name.clone(),
+                                    size: data.len() as u64,
+                                    sha256: farol_core::access::hex_lower(
+                                        &farol_core::ops::sha256_bytes(&data),
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                println!("arquivo pedido recusado: sessao={session} {name}: {e:#}");
+                                send_to_session(
+                                    conn,
+                                    device,
+                                    session,
+                                    sessions,
+                                    &farol_core::session_proto::SessionMessage::FileList {
+                                        files: Vec::new(),
+                                        detail: format!("arquivo recusado: {e:#}"),
+                                    },
+                                )
+                                .await?;
+                            }
+                        }
+                        return Ok(());
                     }
                     farol_core::session_proto::SessionMessage::InputEvent { event } => {
                         use crate::media::InputInjector;
@@ -1603,11 +1802,15 @@ async fn handle_server_stream(
                                 },
                                 Some(frame),
                             ) => {
-                                let (x, y) = match crate::media::screen_size() {
-                                    Some(screen) if !headless => {
-                                        video::frame_to_screen(x, y, frame, screen)
-                                    }
-                                    _ => (x, y),
+                                let (x, y) = if headless {
+                                    (x, y)
+                                } else {
+                                    crate::media::map_to_desktop(
+                                        x,
+                                        y,
+                                        frame,
+                                        video::active_monitor(session).as_ref(),
+                                    )
                                 };
                                 farol_core::session_proto::InputKind::MouseMove { x, y, monitor_id }
                             }
@@ -1689,8 +1892,17 @@ async fn handle_server_stream(
                             let mut guard = file_receivers.write().await;
                             if let Some(recv) = guard.get_mut(&transfer_id) {
                                 let ack = recv.push_chunk(offset, data);
-                                let file = recv.finish().map(|data| (recv.name.clone(), data));
-                                (ack, file, recv.next_offset())
+                                // so remonta quando tudo chegou (antes: a cada bloco)
+                                let file = if recv.complete() {
+                                    recv.finish().map(|data| (recv.name.clone(), data))
+                                } else {
+                                    None
+                                };
+                                let next = recv.next_offset();
+                                if file.is_some() {
+                                    guard.remove(&transfer_id);
+                                }
+                                (ack, file, next)
                             } else {
                                 (None, None, 0)
                             }

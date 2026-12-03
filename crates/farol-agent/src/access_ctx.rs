@@ -203,7 +203,10 @@ pub fn action_for(msg: &SessionMessage) -> Option<Action> {
         SessionMessage::InputEvent { .. } => Some(Action::Input),
         SessionMessage::ChatMessage { .. } => Some(Action::Chat),
         SessionMessage::ClipboardUpdate { .. } => Some(Action::Clipboard),
-        SessionMessage::FileOffer { .. } | SessionMessage::FileChunk { .. } => Some(Action::Files),
+        SessionMessage::FileOffer { .. }
+        | SessionMessage::FileChunk { .. }
+        | SessionMessage::FileListRequest
+        | SessionMessage::FileRequest { .. } => Some(Action::Files),
         SessionMessage::PrivacyMode { .. } => Some(Action::Privacy),
         SessionMessage::RecordingNotice { .. } => Some(Action::Record),
         SessionMessage::WakeOnLan { .. } => Some(Action::Wake),
@@ -306,6 +309,18 @@ mod tests {
             offset: 0,
         };
         assert_eq!(action_for(&ack), None);
+        assert_eq!(
+            action_for(&SessionMessage::FileListRequest),
+            Some(Action::Files)
+        );
+        assert_eq!(
+            action_for(&SessionMessage::FileRequest { name: "a".into() }),
+            Some(Action::Files)
+        );
+        assert_eq!(
+            action_for(&SessionMessage::MonitorList { monitors: vec![] }),
+            Some(Action::View)
+        );
         assert!(!Permissions::VIEW_ONLY.allows(Action::Clipboard));
     }
 }

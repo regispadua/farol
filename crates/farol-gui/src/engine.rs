@@ -1,5 +1,8 @@
 //! Motor de sessao do controlador para a GUI: conecta, autentica, recebe e
 //! decodifica video continuo e envia entrada, numa thread propria (tokio).
+//! Tambem cuida dos recursos da sessao: modo privacidade, gravacao `.frec`,
+//! chat, arquivos (envio e download da pasta compartilhada do host), troca de
+//! monitor e Wake-on-LAN pelo agente.
 //!
 //! A GUI so troca mensagens com o motor ([`Command`], [`EngineEvent`] e o
 //! ultimo quadro em [`FrameSlot`]); nenhum tipo do egui entra aqui, entao o
@@ -7,6 +10,7 @@
 //! `farol-client` (registro assinado + TOFU, oferta hibrida X25519+ML-KEM,
 //! hole punching opcional, relay, fallback WSS).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,9 +23,13 @@ use farol_core::ids::{DeviceId, SessionId};
 use farol_core::protocol::{
     Envelope, Message, Permissions, RejectReason, auth_signing_payload, hello_ack_signing_payload,
 };
-use farol_core::session_proto::{InputKind, SessionMessage, VideoChunkAssembler, VideoCodec};
+use farol_core::session_proto::{
+    CHUNK_DATA_MAX, FileReceiver, InputKind, MonitorInfo, SHARED_FILE_MAX, SessionMessage,
+    SharedFile, VideoChunkAssembler, VideoCodec,
+};
 use tokio::sync::mpsc;
 
+use crate::fase6::Recorder;
 use crate::identity_store;
 
 /// Parametros de conexao ja validados.
@@ -65,6 +73,14 @@ pub struct ConnectParams {
     pub bitrate_kbps: u32,
     /// Binario OpenH264 da Cisco.
     pub openh264_lib: Option<PathBuf>,
+    /// Permissoes pedidas ao host (o host concede no maximo o `--grant`).
+    pub permissions: Permissions,
+    /// Pedir video (`false` = sessao curta so para Wake-on-LAN).
+    pub video: bool,
+    /// Monitor do host (`None` = padrao do agente).
+    pub monitor: Option<u32>,
+    /// Wake-on-LAN pedido ao conectar: MAC e destino opcional.
+    pub wake: Option<(String, Option<String>)>,
 }
 
 /// Comando da GUI para o motor.
@@ -78,6 +94,41 @@ pub enum Command {
         password: Option<String>,
         /// Codigo TOTP.
         totp: Option<String>,
+    },
+    /// Liga (ou renova) e desliga o modo privacidade.
+    Privacy {
+        /// Ligar/renovar (`true`) ou desligar.
+        enabled: bool,
+        /// Validade pedida (s).
+        lease_secs: u32,
+    },
+    /// Comeca a gravar a sessao neste arquivo (`.frec`, nao sobrescreve).
+    StartRecording(PathBuf),
+    /// Para e sela a gravacao.
+    StopRecording,
+    /// Mensagem de chat.
+    Chat(String),
+    /// Envia um arquivo local ao host.
+    SendFile(PathBuf),
+    /// Pede a lista da pasta compartilhada do host.
+    ListRemoteFiles,
+    /// Baixa um arquivo da pasta compartilhada para `dest_dir`.
+    Download {
+        /// Nome como listado.
+        name: String,
+        /// Pasta local.
+        dest_dir: PathBuf,
+    },
+    /// Pede a lista de monitores do host.
+    RequestMonitors,
+    /// Passa a ver outro monitor.
+    SelectMonitor(u32),
+    /// Wake-on-LAN pelo host.
+    Wake {
+        /// MAC.
+        mac: String,
+        /// Destino `ip[:porta]`.
+        target: Option<String>,
     },
     /// Encerrar a sessao.
     Disconnect,
@@ -105,6 +156,71 @@ impl PathKind {
     }
 }
 
+/// Andamento da gravacao.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingEvent {
+    /// Host avisado e arquivo criado.
+    Started {
+        /// Arquivo.
+        path: PathBuf,
+    },
+    /// Quadros gravados ate agora.
+    Progress {
+        /// Quadros.
+        frames: u64,
+    },
+    /// Gravacao selada.
+    Stopped {
+        /// Arquivo.
+        path: PathBuf,
+        /// Quadros.
+        frames: u64,
+        /// Bytes de video.
+        bytes: u64,
+        /// Duracao (ms).
+        duration_ms: u64,
+    },
+    /// Nao comecou ou falhou.
+    Failed(String),
+}
+
+/// Andamento de uma transferencia (id local do motor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEvent {
+    /// Comecou.
+    Started {
+        /// Id local.
+        id: u64,
+        /// Nome do arquivo.
+        name: String,
+        /// Tamanho.
+        size: u64,
+        /// Envio (`true`) ou download.
+        upload: bool,
+    },
+    /// Bytes confirmados (envio) ou recebidos (download).
+    Progress {
+        /// Id local.
+        id: u64,
+        /// Bytes.
+        done: u64,
+    },
+    /// Concluida (`path` = onde o download foi gravado).
+    Done {
+        /// Id local.
+        id: u64,
+        /// Arquivo local (download).
+        path: Option<PathBuf>,
+    },
+    /// Falhou.
+    Failed {
+        /// Id local (0 = antes de comecar).
+        id: u64,
+        /// Motivo.
+        error: String,
+    },
+}
+
 /// Evento do motor para a GUI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
@@ -124,7 +240,7 @@ pub enum EngineEvent {
         /// Motivo.
         reason: String,
     },
-    /// Acesso liberado.
+    /// Acesso liberado (permissoes efetivas).
     AccessGranted {
         /// Permissoes efetivas.
         permissions: Permissions,
@@ -144,6 +260,50 @@ pub enum EngineEvent {
     PermissionDenied(String),
     /// RTT do caminho ativo (ms).
     Rtt(f64),
+    /// Estado do modo privacidade aplicado pelo host.
+    Privacy {
+        /// Ativo?
+        enabled: bool,
+        /// Tela local coberta.
+        screen_hidden: bool,
+        /// Entrada local bloqueada.
+        input_blocked: bool,
+        /// Segundos ate expirar.
+        expires_in_secs: u32,
+        /// Detalhe do host.
+        detail: String,
+    },
+    /// Gravacao.
+    Recording(RecordingEvent),
+    /// Mensagem de chat do host.
+    Chat {
+        /// Remetente.
+        sender: String,
+        /// Texto.
+        text: String,
+        /// Horario (Unix, ms).
+        timestamp_ms: u64,
+    },
+    /// Transferencia de arquivo.
+    Transfer(TransferEvent),
+    /// Lista da pasta compartilhada do host.
+    RemoteFiles {
+        /// Arquivos.
+        files: Vec<SharedFile>,
+        /// Observacao do host.
+        detail: String,
+    },
+    /// Monitores do host.
+    Monitors(Vec<MonitorInfo>),
+    /// Monitor dos quadros recebidos.
+    ActiveMonitor(u32),
+    /// Resultado do Wake-on-LAN.
+    WakeResult {
+        /// Enviado?
+        sent: bool,
+        /// Detalhe.
+        detail: String,
+    },
     /// Sessao terminou (`error` = motivo, se falhou).
     Ended {
         /// Motivo da falha.
@@ -199,38 +359,53 @@ impl Engine {
         let slot = frames.clone();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let cancelled = cancel.clone();
-        let thread = std::thread::Builder::new()
-            .name("farol-gui-sessao".into())
-            .spawn(move || {
-                let events = Events {
-                    tx: ev_tx,
-                    wake: wake.clone(),
-                };
-                let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        events.send(EngineEvent::Ended {
-                            error: Some(format!("runtime: {e}")),
-                        });
-                        return;
-                    }
-                };
-                let result = rt.block_on(async {
+        let thread =
+            std::thread::Builder::new()
+                .name("farol-gui-sessao".into())
+                .spawn(move || {
+                    let events = Events {
+                        tx: ev_tx,
+                        wake: wake.clone(),
+                    };
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            events.send(EngineEvent::Ended {
+                                error: Some(format!("runtime: {e}")),
+                            });
+                            return;
+                        }
+                    };
+                    let in_session = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let result = rt.block_on(async {
+                    let fut = run(params, cmd_rx, events.clone(), slot, wake, in_session.clone());
+                    tokio::pin!(fut);
                     tokio::select! {
-                        r = run(params, cmd_rx, events.clone(), slot, wake) => r,
-                        _ = cancelled.notified() => Err(anyhow::anyhow!("cancelado")),
+                        r = &mut fut => r,
+                        _ = cancelled.notified() => {
+                            // na sessao, o Disconnect ja enviado encerra em ordem
+                            // (sela a gravacao); na conexao, aborta na hora
+                            if in_session.load(std::sync::atomic::Ordering::SeqCst) {
+                                match tokio::time::timeout(Duration::from_secs(3), &mut fut).await {
+                                    Ok(r) => r,
+                                    Err(_) => Err(anyhow::anyhow!("cancelado")),
+                                }
+                            } else {
+                                Err(anyhow::anyhow!("cancelado"))
+                            }
+                        }
                     }
                 });
-                events.send(EngineEvent::Ended {
-                    error: result.err().map(|e| format!("{e:#}")),
-                });
-                rt.shutdown_timeout(Duration::from_secs(1));
-            })
-            .expect("thread da sessao");
+                    events.send(EngineEvent::Ended {
+                        error: result.err().map(|e| format!("{e:#}")),
+                    });
+                    rt.shutdown_timeout(Duration::from_secs(1));
+                })
+                .expect("thread da sessao");
         Self {
             cmd: cmd_tx,
             events: ev_rx,
@@ -246,7 +421,11 @@ impl Engine {
     }
 
     /// Interrompe ja (inclusive durante a conexao ou a espera do aceite).
+    /// Uma gravacao em andamento e selada antes de encerrar.
     pub fn cancel(&self) {
+        // pede o encerramento ordenado; se o motor estiver preso na conexao,
+        // o cancelamento direto vem logo depois
+        let _ = self.cmd.send(Command::Disconnect);
         self.cancel.notify_one();
     }
 
@@ -263,6 +442,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        let _ = self.cmd.send(Command::Disconnect);
         self.cancel.notify_one();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -283,6 +463,9 @@ impl Events {
     }
     fn status(&self, s: impl Into<String>) {
         self.send(EngineEvent::Status(s.into()));
+    }
+    fn transfer(&self, t: TransferEvent) {
+        self.send(EngineEvent::Transfer(t));
     }
 }
 
@@ -391,18 +574,85 @@ fn quality(p: &ConnectParams) -> SessionMessage {
         bitrate_kbps: p.bitrate_kbps,
         codec: p.codec,
         frames: 0,
+        monitor: p.monitor,
     }
 }
 
 /// Renovacao do video continuo (o host encerra sozinho apos 60 s).
 const QUALITY_RENEW: Duration = Duration::from_secs(50);
+/// Download sem progresso por este tempo falha.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+/// Blocos de arquivo em voo no envio.
+const UPLOAD_WINDOW: usize = 16;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Nome seguro para gravar um arquivo recebido (sem caminho).
+pub fn safe_file_name(name: &str) -> String {
+    let partes: Vec<&str> = name.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let base = partes.last().copied().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.').to_string();
+    if cleaned.is_empty() || cleaned == ".." {
+        "arquivo".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Caminho livre em `dir` para `name` (acrescenta ` (n)` se ja existir).
+pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1..10_000 {
+        let candidate = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{stem}-{}", unix_ms()))
+}
+
+/// Download em andamento.
+struct Download {
+    id: u64,
+    name: String,
+    dest_dir: PathBuf,
+    receiver: Option<FileReceiver>,
+    last_progress: Instant,
+    reported: u64,
+}
 
 async fn run(
-    p: ConnectParams,
+    mut p: ConnectParams,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     ev: Events,
     slot: Arc<Mutex<FrameSlot>>,
     wake: Waker,
+    in_session: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -503,7 +753,7 @@ async fn run(
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
     let eph = farol_core::crypto::session::EphemeralKeyPair::generate()?;
-    let p2p_sock = if p.no_p2p || via_wss {
+    let p2p_sock = if p.no_p2p || via_wss || !p.video {
         None
     } else {
         farol_net::p2p::bind().await.ok()
@@ -517,7 +767,7 @@ async fn run(
         &Envelope::new(Message::Connect {
             target: p.target,
             session,
-            permissions: Permissions::FULL,
+            permissions: p.permissions,
             ephemeral_key: eph.public_bytes(),
             ml_kem_public_key: eph.ml_kem_public_bytes(),
             candidates,
@@ -641,9 +891,11 @@ async fn run(
             .spawn(move || decoder_loop(dec_rx, slot, lib, wake))?;
     }
 
-    // 6. credenciais ou video
+    // 6. credenciais ou video/wake
     let mut authed = false;
-    if p.password.is_some() || p.totp.is_some() {
+    let has_creds = p.password.is_some() || p.totp.is_some();
+    let mut wake_sent = false;
+    if has_creds {
         ev.status("enviando credenciais ao host");
         sess.send(&SessionMessage::AccessAuth {
             password: p.password.clone(),
@@ -651,13 +903,32 @@ async fn run(
         })
         .await?;
     } else {
-        sess.send(&quality(&p)).await?;
+        if p.video {
+            sess.send(&quality(&p)).await?;
+        }
+        if let Some((mac, target)) = p.wake.clone() {
+            wake_sent = true;
+            sess.send(&SessionMessage::WakeOnLan { mac, target })
+                .await?;
+        }
     }
-    let mut streaming = !(p.password.is_some() || p.totp.is_some());
+    let mut streaming = p.video && !has_creds;
     let mut got_video = false;
     let mut last_quality = Instant::now();
     let mut assembler = VideoChunkAssembler::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+
+    // recursos da sessao
+    let mut last_media_json: Option<String> = None;
+    let mut recorder: Option<Recorder> = None;
+    let mut record_pending: Option<PathBuf> = None;
+    let mut await_keyframe = false;
+    let mut rec_reported = 0u64;
+    let mut uploads: HashMap<u64, mpsc::UnboundedSender<u64>> = HashMap::new();
+    let mut download: Option<Download> = None;
+    let mut active_monitor: Option<u32> = None;
+    let mut next_id = 1u64;
+    in_session.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let result: Result<()> = loop {
         tokio::select! {
@@ -671,10 +942,14 @@ async fn run(
                     SessionMessage::AccessResult { granted: true, permissions, .. } => {
                         authed = true;
                         ev.send(EngineEvent::AccessGranted { permissions });
-                        if !streaming {
+                        if !streaming && p.video {
                             streaming = true;
                             last_quality = Instant::now();
                             sess.send(&quality(&p)).await?;
+                        }
+                        if !wake_sent && let Some((mac, target)) = p.wake.clone() {
+                            wake_sent = true;
+                            sess.send(&SessionMessage::WakeOnLan { mac, target }).await?;
                         }
                     }
                     SessionMessage::AccessResult { granted: false, reason, .. } => {
@@ -687,22 +962,184 @@ async fn run(
                             ev.send(EngineEvent::AuthRequired {
                                 reason: "o host exige senha/TOTP (acesso nao assistido)".into(),
                             });
-                        } else {
-                            ev.send(EngineEvent::PermissionDenied(a));
+                            continue;
+                        }
+                        match a.as_str() {
+                            "record" if record_pending.take().is_some() => {
+                                ev.send(EngineEvent::Recording(RecordingEvent::Failed(
+                                    "o host nao concedeu a permissao de gravacao (record)".into(),
+                                )));
+                            }
+                            "files" => {
+                                // encerra os envios (a tarefa reporta a falha)
+                                uploads.clear();
+                                if let Some(d) = download.take() {
+                                    ev.transfer(TransferEvent::Failed {
+                                        id: d.id,
+                                        error: "o host nao concedeu a permissao de arquivos (files)".into(),
+                                    });
+                                }
+                            }
+                            "wake" if !p.video => {
+                                ev.send(EngineEvent::WakeResult {
+                                    sent: false,
+                                    detail: "o host nao concedeu a permissao wake".into(),
+                                });
+                                break Ok(());
+                            }
+                            _ => {}
+                        }
+                        ev.send(EngineEvent::PermissionDenied(a));
+                    }
+                    m @ SessionMessage::MediaInfo { .. } => {
+                        last_media_json = serde_json::to_string(&m).ok();
+                        if let (Some(r), Some(json)) = (recorder.as_mut(), last_media_json.as_deref())
+                            && let Err(e) = r.media_info(json)
+                        {
+                            fail_recording(&mut recorder, &identity, &ev, &sess, format!("{e:#}")).await;
+                        }
+                        if let SessionMessage::MediaInfo { capture, encoder, codec, fallback, .. } = m {
+                            ev.send(EngineEvent::MediaInfo { capture, encoder, codec, fallback });
                         }
                     }
-                    SessionMessage::MediaInfo { capture, encoder, codec, fallback, .. } => {
-                        ev.send(EngineEvent::MediaInfo { capture, encoder, codec, fallback });
-                    }
                     m @ SessionMessage::VideoChunk { .. } => {
-                        if let Some(SessionMessage::VideoFrame { width, height, codec, keyframe, data, .. }) = assembler.push(m) {
+                        if let Some(SessionMessage::VideoFrame { monitor_id, width, height, codec, keyframe, data }) = assembler.push(m) {
                             got_video = true;
+                            if active_monitor != Some(monitor_id) {
+                                active_monitor = Some(monitor_id);
+                                ev.send(EngineEvent::ActiveMonitor(monitor_id));
+                            }
+                            if let Some(r) = recorder.as_mut() {
+                                if await_keyframe && keyframe {
+                                    await_keyframe = false;
+                                }
+                                if !await_keyframe
+                                    && let Err(e) = r.frame(codec, keyframe, width, height, &data)
+                                {
+                                    fail_recording(&mut recorder, &identity, &ev, &sess, format!("{e:#}")).await;
+                                }
+                            }
                             let _ = dec_tx.send((codec, width, height, keyframe, data));
                         }
                     }
-                    SessionMessage::VideoFrame { width, height, codec, keyframe, data, .. } => {
+                    SessionMessage::VideoFrame { monitor_id, width, height, codec, keyframe, data } => {
                         got_video = true;
+                        if active_monitor != Some(monitor_id) {
+                            active_monitor = Some(monitor_id);
+                            ev.send(EngineEvent::ActiveMonitor(monitor_id));
+                        }
+                        if let Some(r) = recorder.as_mut()
+                            && (keyframe || !await_keyframe)
+                        {
+                            await_keyframe = false;
+                            if let Err(e) = r.frame(codec, keyframe, width, height, &data) {
+                                fail_recording(&mut recorder, &identity, &ev, &sess, format!("{e:#}")).await;
+                            }
+                        }
                         let _ = dec_tx.send((codec, width, height, keyframe, data));
+                    }
+                    SessionMessage::PrivacyStatus { enabled, screen_hidden, input_blocked, expires_in_secs, detail } => {
+                        ev.send(EngineEvent::Privacy { enabled, screen_hidden, input_blocked, expires_in_secs, detail });
+                    }
+                    SessionMessage::RecordingAck { active: true } => {
+                        if let Some(path) = record_pending.take() {
+                            match start_recorder(&path, &identity, device, session, &peer.to_string()) {
+                                Ok(mut r) => {
+                                    if let Some(json) = &last_media_json {
+                                        let _ = r.media_info(json);
+                                    }
+                                    recorder = Some(r);
+                                    rec_reported = 0;
+                                    // pipeline novo no host comeca com keyframe
+                                    await_keyframe = true;
+                                    if streaming {
+                                        last_quality = Instant::now();
+                                        sess.send(&quality(&p)).await?;
+                                    }
+                                    ev.send(EngineEvent::Recording(RecordingEvent::Started { path }));
+                                }
+                                Err(e) => {
+                                    let _ = sess.send(&SessionMessage::RecordingNotice { active: false }).await;
+                                    ev.send(EngineEvent::Recording(RecordingEvent::Failed(format!("{e:#}"))));
+                                }
+                            }
+                        }
+                    }
+                    SessionMessage::ChatMessage { sender, text, timestamp_ms } => {
+                        ev.send(EngineEvent::Chat { sender, text, timestamp_ms });
+                    }
+                    SessionMessage::MonitorList { monitors } => {
+                        ev.send(EngineEvent::Monitors(monitors));
+                    }
+                    SessionMessage::FileAck { transfer_id, offset } => {
+                        if let Some(tx) = uploads.get(&transfer_id) && tx.send(offset).is_err() {
+                            uploads.remove(&transfer_id);
+                        }
+                    }
+                    SessionMessage::FileList { files, detail } => {
+                        if detail.starts_with("arquivo recusado")
+                            && let Some(d) = download.take_if(|d| d.receiver.is_none())
+                        {
+                            ev.transfer(TransferEvent::Failed { id: d.id, error: detail });
+                            continue;
+                        }
+                        ev.send(EngineEvent::RemoteFiles { files, detail });
+                    }
+                    SessionMessage::FileOffer { transfer_id, name, size, sha256 } => {
+                        // so aceita o que foi pedido (nada nao solicitado e gravado)
+                        let Some(d) = download.as_mut() else { continue };
+                        if d.receiver.is_some() || d.name != name {
+                            continue;
+                        }
+                        if size > SHARED_FILE_MAX || size == 0 {
+                            let id = d.id;
+                            download = None;
+                            ev.transfer(TransferEvent::Failed {
+                                id,
+                                error: format!("tamanho recusado: {size} bytes"),
+                            });
+                            continue;
+                        }
+                        d.receiver = Some(FileReceiver::new(transfer_id, name.clone(), size, sha256));
+                        d.last_progress = Instant::now();
+                        ev.transfer(TransferEvent::Started { id: d.id, name, size, upload: false });
+                    }
+                    SessionMessage::FileChunk { transfer_id, offset, data } => {
+                        let Some(d) = download.as_mut() else { continue };
+                        let Some(r) = d.receiver.as_mut().filter(|r| r.transfer_id == transfer_id) else { continue };
+                        if r.push_chunk(offset, data).is_none() {
+                            continue;
+                        }
+                        d.last_progress = Instant::now();
+                        let done = r.next_offset();
+                        if !r.complete() {
+                            if done - d.reported >= 256 * 1024 {
+                                d.reported = done;
+                                ev.transfer(TransferEvent::Progress { id: d.id, done });
+                            }
+                            continue;
+                        }
+                        let d = download.take().expect("download ativo");
+                        let r = d.receiver.expect("receptor");
+                        match r.finish() {
+                            None => ev.transfer(TransferEvent::Failed {
+                                id: d.id,
+                                error: "SHA-256 nao confere: arquivo descartado".into(),
+                            }),
+                            Some(bytes) => {
+                                ev.transfer(TransferEvent::Progress { id: d.id, done: r.size });
+                                match save_download(&d.dest_dir, &d.name, &bytes).await {
+                                    Ok(path) => ev.transfer(TransferEvent::Done { id: d.id, path: Some(path) }),
+                                    Err(e) => ev.transfer(TransferEvent::Failed { id: d.id, error: format!("{e:#}") }),
+                                }
+                            }
+                        }
+                    }
+                    SessionMessage::WakeResult { sent, detail } => {
+                        ev.send(EngineEvent::WakeResult { sent, detail });
+                        if !p.video {
+                            break Ok(());
+                        }
                     }
                     _ => {}
                 }
@@ -714,6 +1151,83 @@ async fn run(
                     ev.status("enviando credenciais ao host");
                     sess.send(&SessionMessage::AccessAuth { password, totp }).await?;
                 }
+                Some(Command::Privacy { enabled, lease_secs }) => {
+                    sess.send(&SessionMessage::PrivacyMode { enabled, lease_secs }).await?;
+                }
+                Some(Command::StartRecording(path)) => {
+                    if recorder.is_some() || record_pending.is_some() {
+                        continue;
+                    }
+                    if path.exists() {
+                        ev.send(EngineEvent::Recording(RecordingEvent::Failed(format!(
+                            "{} ja existe (a gravacao nunca sobrescreve)", path.display()
+                        ))));
+                        continue;
+                    }
+                    record_pending = Some(path);
+                    sess.send(&SessionMessage::RecordingNotice { active: true }).await?;
+                }
+                Some(Command::StopRecording) => {
+                    if let Some(r) = recorder.take() {
+                        ev.send(EngineEvent::Recording(seal(r, &identity)));
+                        sess.send(&SessionMessage::RecordingNotice { active: false }).await?;
+                    }
+                }
+                Some(Command::Chat(text)) => {
+                    sess.send(&SessionMessage::ChatMessage {
+                        sender: device.to_string(),
+                        text,
+                        timestamp_ms: unix_ms(),
+                    })
+                    .await?;
+                }
+                Some(Command::SendFile(path)) => {
+                    let id = next_id;
+                    next_id += 1;
+                    let mut raw = [0u8; 8];
+                    getrandom::fill(&mut raw).context("id da transferencia")?;
+                    let wire_id = u64::from_be_bytes(raw);
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    uploads.insert(wire_id, tx);
+                    tokio::spawn(upload(sess.clone(), id, wire_id, path, rx, ev.clone()));
+                }
+                Some(Command::ListRemoteFiles) => {
+                    sess.send(&SessionMessage::FileListRequest).await?;
+                }
+                Some(Command::Download { name, dest_dir }) => {
+                    let id = next_id;
+                    next_id += 1;
+                    if download.is_some() {
+                        ev.transfer(TransferEvent::Failed {
+                            id,
+                            error: "aguarde o download atual terminar".into(),
+                        });
+                        continue;
+                    }
+                    download = Some(Download {
+                        id,
+                        name: name.clone(),
+                        dest_dir,
+                        receiver: None,
+                        last_progress: Instant::now(),
+                        reported: 0,
+                    });
+                    sess.send(&SessionMessage::FileRequest { name }).await?;
+                }
+                Some(Command::RequestMonitors) => {
+                    sess.send(&SessionMessage::MonitorList { monitors: Vec::new() }).await?;
+                }
+                Some(Command::SelectMonitor(m)) => {
+                    p.monitor = Some(m);
+                    if streaming {
+                        last_quality = Instant::now();
+                        await_keyframe = recorder.is_some();
+                        sess.send(&quality(&p)).await?;
+                    }
+                }
+                Some(Command::Wake { mac, target }) => {
+                    sess.send(&SessionMessage::WakeOnLan { mac, target }).await?;
+                }
             },
             _ = tick.tick() => {
                 if link.server.close_reason().is_some() && link.direct.as_ref().is_none_or(|d| d.close_reason().is_some()) {
@@ -724,10 +1238,29 @@ async fn run(
                     last_quality = Instant::now();
                     sess.send(&quality(&p)).await?;
                 }
+                if let Some(r) = &recorder && r.frames() != rec_reported {
+                    rec_reported = r.frames();
+                    ev.send(EngineEvent::Recording(RecordingEvent::Progress { frames: rec_reported }));
+                }
+                if let Some(d) = download.take_if(|d| d.last_progress.elapsed() > DOWNLOAD_STALL) {
+                    ev.transfer(TransferEvent::Failed {
+                        id: d.id,
+                        error: "o host nao enviou o arquivo (tempo esgotado)".into(),
+                    });
+                }
             }
         }
     };
 
+    // gravacao em andamento e selada mesmo se a sessao caiu
+    if let Some(r) = recorder.take() {
+        ev.send(EngineEvent::Recording(seal(r, &identity)));
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            sess.send(&SessionMessage::RecordingNotice { active: false }),
+        )
+        .await;
+    }
     drop(dec_tx);
     if let Some(d) = &link.direct {
         d.close(0u32.into(), b"fim");
@@ -736,6 +1269,185 @@ async fn run(
     let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
     drop(direct);
     result
+}
+
+fn start_recorder(
+    path: &Path,
+    identity: &farol_core::crypto::Identity,
+    device: DeviceId,
+    session: SessionId,
+    host: &str,
+) -> Result<Recorder> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("nao foi possivel criar {}", dir.display()))?;
+    }
+    let header = farol_core::recording::RecordingHeader {
+        session: session.to_string(),
+        recorder: device.to_string(),
+        recorder_key: farol_core::access::hex_lower(&identity.public_key().to_bytes()),
+        host: host.to_string(),
+        started_at_unix_ms: unix_ms(),
+        farol_version: farol_core::VERSION.to_string(),
+    };
+    Recorder::create(path, &header)
+}
+
+fn seal(r: Recorder, identity: &farol_core::crypto::Identity) -> RecordingEvent {
+    let path = r.path().to_path_buf();
+    match r.finish(identity) {
+        Ok((path, end)) => RecordingEvent::Stopped {
+            path,
+            frames: end.frames,
+            bytes: end.bytes,
+            duration_ms: end.duration_ms,
+        },
+        Err(e) => RecordingEvent::Failed(format!(
+            "falha ao selar {}: {e:#} (o arquivo fica sem selo)",
+            path.display()
+        )),
+    }
+}
+
+async fn fail_recording(
+    recorder: &mut Option<Recorder>,
+    identity: &farol_core::crypto::Identity,
+    ev: &Events,
+    sess: &Sess,
+    error: String,
+) {
+    if let Some(r) = recorder.take() {
+        // sela o que ja foi gravado e avisa o erro
+        let sealed = seal(r, identity);
+        ev.send(EngineEvent::Recording(RecordingEvent::Failed(format!(
+            "gravacao interrompida: {error}"
+        ))));
+        ev.send(EngineEvent::Recording(sealed));
+        let _ = sess
+            .send(&SessionMessage::RecordingNotice { active: false })
+            .await;
+    }
+}
+
+async fn save_download(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("nao foi possivel criar {}", dir.display()))?;
+    let path = unique_path(dir, &safe_file_name(name));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("nao foi possivel criar {}", path.display()))?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    std::io::Write::flush(&mut f)?;
+    Ok(path)
+}
+
+async fn upload(
+    sess: Sess,
+    id: u64,
+    wire_id: u64,
+    path: PathBuf,
+    acks: mpsc::UnboundedReceiver<u64>,
+    ev: Events,
+) {
+    match upload_inner(&sess, id, wire_id, &path, acks, &ev).await {
+        Ok(()) => ev.transfer(TransferEvent::Done { id, path: None }),
+        Err(e) => ev.transfer(TransferEvent::Failed {
+            id,
+            error: format!("{e:#}"),
+        }),
+    }
+}
+
+async fn upload_inner(
+    sess: &Sess,
+    id: u64,
+    wire_id: u64,
+    path: &Path,
+    mut acks: mpsc::UnboundedReceiver<u64>,
+    ev: &Events,
+) -> Result<()> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("{}: nao encontrado", path.display()))?;
+    if !meta.is_file() {
+        bail!("{}: nao e um arquivo", path.display());
+    }
+    if meta.len() == 0 {
+        bail!("{}: arquivo vazio", path.display());
+    }
+    if meta.len() > SHARED_FILE_MAX {
+        bail!(
+            "{}: {} bytes, acima do limite de {} bytes",
+            path.display(),
+            meta.len(),
+            SHARED_FILE_MAX
+        );
+    }
+    let data = std::fs::read(path)?;
+    let name = safe_file_name(&path.to_string_lossy());
+    let size = data.len() as u64;
+    ev.transfer(TransferEvent::Started {
+        id,
+        name: name.clone(),
+        size,
+        upload: true,
+    });
+    sess.send(&SessionMessage::FileOffer {
+        transfer_id: wire_id,
+        name,
+        size,
+        sha256: farol_core::ops::sha256_bytes(&data),
+    })
+    .await?;
+    let gone = || anyhow::anyhow!("envio interrompido (permissao negada ou sessao encerrada)");
+    match tokio::time::timeout(Duration::from_secs(10), acks.recv()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(gone()),
+        Err(_) => bail!("o host nao respondeu a oferta do arquivo"),
+    }
+    let mut acked = 0u64;
+    let mut reported = 0u64;
+    let mut set = tokio::task::JoinSet::new();
+    for (i, part) in data.chunks(CHUNK_DATA_MAX).enumerate() {
+        let s = sess.clone();
+        let msg = SessionMessage::FileChunk {
+            transfer_id: wire_id,
+            offset: (i * CHUNK_DATA_MAX) as u64,
+            data: part.to_vec(),
+        };
+        set.spawn(async move { s.send(&msg).await });
+        while set.len() >= UPLOAD_WINDOW {
+            if let Some(r) = set.join_next().await {
+                r.context("tarefa de envio")??;
+            }
+        }
+        loop {
+            match acks.try_recv() {
+                Ok(o) => acked = acked.max(o),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return Err(gone()),
+            }
+        }
+        if acked - reported >= 256 * 1024 {
+            reported = acked;
+            ev.transfer(TransferEvent::Progress { id, done: acked });
+        }
+    }
+    while let Some(r) = set.join_next().await {
+        r.context("tarefa de envio")??;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while acked < size {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, acks.recv()).await {
+            Ok(Some(o)) => acked = acked.max(o),
+            Ok(None) => return Err(gone()),
+            Err(_) => bail!("o host nao confirmou o arquivo completo ({acked} de {size} bytes)"),
+        }
+    }
+    ev.transfer(TransferEvent::Progress { id, done: size });
+    Ok(())
 }
 
 fn decoder_loop(
@@ -793,5 +1505,24 @@ mod tests {
         assert_eq!(PathKind::Direct.label(), "P2P direto");
         assert_eq!(PathKind::RelayWss.label(), "Relay (WSS)");
         assert!(reject_text(&RejectReason::Denied).contains("recusou"));
+    }
+
+    #[test]
+    fn nomes_de_arquivo_recebido_sao_seguros_e_unicos() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("C:\\x\\rel.pdf"), "rel.pdf");
+        assert_eq!(safe_file_name("a:b?.txt"), "a_b_.txt");
+        assert_eq!(safe_file_name(".."), "arquivo");
+        assert_eq!(safe_file_name("nome. "), "nome");
+        let dir = std::env::temp_dir().join(format!("farol-gui-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a (1).txt"));
+        std::fs::write(dir.join("a (1).txt"), b"1").unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a (2).txt"));
+        assert_eq!(unique_path(&dir, "sem"), dir.join("sem"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

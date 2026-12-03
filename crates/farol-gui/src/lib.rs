@@ -19,6 +19,11 @@ pub mod recents;
 pub mod shell;
 pub mod state;
 
+/// Gravacao `.frec`, verificacao e agenda Wake-on-LAN do `farol-client`
+/// (mesmo codigo e mesmo `wol.json`).
+#[path = "../../farol-client/src/fase6.rs"]
+pub mod fase6;
+
 /// Mesma identidade e diretorio de dados do `farol-client` (TOFU incluso).
 #[path = "../../farol-client/src/identity_store.rs"]
 pub mod identity_store;

@@ -1,5 +1,6 @@
 //! Fase 6 no controlador: gravacao local, verificacao/exportacao e agenda
-//! Wake-on-LAN.
+//! Wake-on-LAN. Tambem incluido pelo `farol-gui` (mesmo codigo, sem saida
+//! no terminal nas funcoes de biblioteca).
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use farol_core::recording::{RecordedFrame, RecordingHeader, RecordingWriter};
+use farol_core::recording::{RecordedFrame, RecordingEnd, RecordingHeader, RecordingWriter};
 use farol_core::session_proto::VideoCodec;
 use serde::{Deserialize, Serialize};
 
@@ -71,19 +72,27 @@ impl Recorder {
         )?)
     }
 
+    /// Arquivo de destino.
+    #[allow(dead_code)] // usado pelo farol-gui (inclui este arquivo)
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Quadros gravados ate agora.
+    #[allow(dead_code)] // usado pelo farol-gui (inclui este arquivo)
+    pub fn frames(&self) -> u64 {
+        self.next_id
+    }
+
     /// Fecha com o selo assinado pela identidade do controlador.
-    pub fn finish(self, identity: &farol_core::crypto::Identity) -> Result<()> {
+    pub fn finish(
+        self,
+        identity: &farol_core::crypto::Identity,
+    ) -> Result<(PathBuf, RecordingEnd)> {
         let path = self.path;
         let (mut out, end) = self.writer.finish(|m| identity.sign_bytes(m))?;
         out.flush()?;
-        println!(
-            "gravacao: {} quadro(s), {} bytes de video, {} ms, selada -> {}",
-            end.frames,
-            end.bytes,
-            end.duration_ms,
-            path.display()
-        );
-        Ok(())
+        Ok((path, end))
     }
 }
 
@@ -213,19 +222,26 @@ impl WolBook {
     }
 }
 
-/// Envio local (o controlador esta na mesma rede do alvo).
-pub fn wake_local(host: &WolHost) -> Result<()> {
+/// Envio local (o controlador esta na mesma rede do alvo). Devolve os bytes
+/// enviados, o MAC normalizado e o destino.
+pub fn wake_local(host: &WolHost) -> Result<(usize, String, std::net::SocketAddr)> {
     let mac: farol_core::wol::MacAddr = host.mac.parse()?;
     let target = match &host.target {
         Some(t) => farol_core::wol::parse_target(t)?,
         None => farol_core::wol::DEFAULT_TARGET,
     };
     let n = farol_net::wol::send(mac, target)?;
-    println!(
-        "wol: magic packet de {n} bytes enviado localmente para {} ({mac}) via {target}",
-        host.name
-    );
-    Ok(())
+    Ok((n, mac.to_string(), target))
+}
+
+impl WolBook {
+    /// Remove pelo nome; devolve se existia.
+    #[allow(dead_code)] // usado pelo farol-gui (inclui este arquivo)
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.hosts.len();
+        self.hosts.retain(|h| h.name != name);
+        before != self.hosts.len()
+    }
 }
 
 #[cfg(test)]

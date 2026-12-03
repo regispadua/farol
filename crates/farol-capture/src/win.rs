@@ -255,6 +255,48 @@ impl DxgiCapturer {
     }
 }
 
+/// Monitores ligados a area de trabalho, na ordem usada por `DxgiCapturer::new`.
+pub fn list_outputs() -> Result<Vec<crate::MonitorDesc>> {
+    // SAFETY: enumeracao COM; DXGI_ERROR_NOT_FOUND encerra cada laco.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1 falhou")?;
+        let mut out = Vec::new();
+        let mut a = 0u32;
+        loop {
+            let adapter = match factory.EnumAdapters1(a) {
+                Ok(x) => x,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e).context("EnumAdapters1"),
+            };
+            let mut o = 0u32;
+            loop {
+                let output = match adapter.EnumOutputs(o) {
+                    Ok(x) => x,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e).context("EnumOutputs"),
+                };
+                let desc = output.GetDesc()?;
+                if desc.AttachedToDesktop.as_bool() {
+                    let n = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(32);
+                    let r = desc.DesktopCoordinates;
+                    out.push(crate::MonitorDesc {
+                        index: out.len() as u32,
+                        name: String::from_utf16_lossy(&desc.DeviceName[..n]),
+                        x: r.left,
+                        y: r.top,
+                        width: (r.right - r.left).max(0) as u32,
+                        height: (r.bottom - r.top).max(0) as u32,
+                        primary: r.left == 0 && r.top == 0,
+                    });
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+        Ok(out)
+    }
+}
+
 unsafe fn find_output(
     factory: &IDXGIFactory1,
     monitor: u32,

@@ -79,12 +79,17 @@ privacidade no Linux e WOL em rede fisica nao validados.
 GUI, etapa 1 (ver [docs/gui.md](docs/gui.md)):
 - Cliente grafico: conexao, recentes e favoritos, senha/TOTP, video em tempo real, teclado e mouse, barra de status.
 - Dialogo de aceite no host, com prazo e recusa segura.
+- **Etapa 2:** motor com privacidade, gravacao, chat, arquivos, monitores e Wake-on-LAN
+  integrado nesta rodada; botoes, player e telas de sessao ficam pendentes (ver
+  [docs/gui.md](docs/gui.md)).
 
 Validado com testes de estado, testes offscreen, E2E contra servidor e agente reais e uso manual no Windows 11. Nao foi executada no Linux.
 
 O que **nao** esta implementado: VP9 e codecs por hardware, captura Wayland via
-portal (GNOME/KDE), injecao de entrada no Linux, segunda etapa da GUI (privacidade,
-gravacao, player `.frec`, Wake-on-LAN, chat/arquivos/clipboard na tela) e instaladores.
+portal (GNOME/KDE), injecao de entrada no Linux, telas da segunda etapa da GUI (botoes de
+privacidade/gravacao, player `.frec`, Wake-on-LAN, chat/arquivos/clipboard na tela) e
+instaladores. O motor da segunda etapa (privacidade, gravacao, chat, arquivos, monitores,
+Wake-on-LAN) foi integrado nesta rodada.
 
 ## Comecando
 
@@ -125,11 +130,11 @@ No host, sem `--headless`, o agente pergunta ao usuario local antes de cada sess
 |---|---|---|
 | 0 | Repositorio, licenca, protocolo, identidade, CI | concluida |
 | 1 | Sinalizacao, P2P e relay com QUIC | relay, TLS verificado no QUIC e hole punching coordenado entregues e testados (loopback); NAT real nao validado |
-| 2 | Captura e controle de tela Windows/Linux | captura DXGI/GDI + H.264 entregues e testados no Windows; Linux so compilado; GUI etapa 1 (video + entrada) entregue; injecao Linux, VP9/hardware pendentes |
+| 2 | Captura e controle de tela Windows/Linux | captura DXGI/GDI + H.264 entregues e testados no Windows; Linux so compilado; GUI etapa 1 (video + entrada) entregue; injecao Linux, VP9/hardware pendentes; GUI etapa 2 (motor) integrado nesta rodada |
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
 | 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; aceite visual no host entregue |
 | 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (download HTTPS, aplicar/reverter com `farol-update`), WSS 443 com TLS verificado entregues e testados; 443 no Linux documentada (nao validada); instaladores pendentes |
-| 6 | Wayland, multi-monitor, modo privacidade, gravacao, Wake-on-LAN | backend de privacidade (Windows), gravacao e WOL entregues e testados; Wayland portal, multi-monitor e telas da GUI (etapa 2) pendentes |
+| 6 | Wayland, multi-monitor, modo privacidade, gravacao, Wake-on-LAN | backend de privacidade (Windows), gravacao e WOL entregues e testados; Wayland portal e multi-monitor pendentes; telas da GUI (etapa 2) em andamento |
 
 ## Seguranca
 

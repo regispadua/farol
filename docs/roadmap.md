@@ -54,7 +54,7 @@
 
 - [x] Transferencia de arquivos com retomada e hash (implementada; SHA-256 + chunks + smoke E2E ok)
 - [ ] Clipboard bidirecional
-- [ ] Chat da sessao
+- [ ] Chat da sessao (protocolo e motor da GUI entregues nesta etapa; GUI pendente)
 - [ ] Sessao de audio
 
 ## Fase 4 - Acesso governado
@@ -132,6 +132,9 @@ Backend entregue nesta rodada; telas e botoes ficam para a fase de GUI.
 
 Etapa 1 entregue (ver `docs/gui.md`). Pendente:
 
+- [x] Motor (`farol-gui::engine` + `state::Flow`) com privacidade, gravacao, chat,
+      arquivos, monitores e Wake-on-LAN: comandos `Command`, eventos `EngineEvent` e
+      estado aplicado na `Flow`; testes unitarios novos.
 - [ ] Botoes de modo privacidade e gravacao na barra da sessao
 - [ ] Player de gravacoes `.frec` com verificacao do selo
 - [ ] Tela de Wake-on-LAN (agenda e envio)

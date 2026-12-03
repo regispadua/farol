@@ -42,6 +42,10 @@ struct Args {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(1..=60))]
     fps: u8,
 
+    /// Monitor do host a capturar no --test-screen (padrao: o do agente).
+    #[arg(long)]
+    monitor: Option<u32>,
+
     /// Taxa alvo do video (kbps).
     #[arg(long, default_value_t = 2000)]
     bitrate_kbps: u32,
@@ -275,7 +279,12 @@ async fn main() -> Result<()> {
             host.target = args.wol_target.clone();
         }
         if args.connect.is_none() && host.via.is_none() {
-            return fase6::wake_local(&host);
+            let (n, mac, target) = fase6::wake_local(&host)?;
+            println!(
+                "wol: magic packet de {n} bytes enviado localmente para {} ({mac}) via {target}",
+                host.name
+            );
+            return Ok(());
         }
         wake_via = host.via.clone();
         wake_req = Some(WakeRequest {
@@ -1048,6 +1057,7 @@ async fn run_connect(
                     bitrate_kbps: args.bitrate_kbps,
                     codec: args.codec,
                     frames: args.frames,
+                    monitor: args.monitor,
                 };
                 let (relay_seq, ct) = cipher.encrypt_next(&q.encode()?)?;
                 let relay = Envelope::new(Message::Relay {
@@ -1226,7 +1236,14 @@ async fn run_connect(
                 }
                 video.summary();
                 if let Some((r, identity)) = recorder.take() {
-                    r.finish(&identity)?;
+                    let (path, end) = r.finish(&identity)?;
+                    println!(
+                        "gravacao: {} quadro(s), {} bytes de video, {} ms, selada -> {}",
+                        end.frames,
+                        end.bytes,
+                        end.duration_ms,
+                        path.display()
+                    );
                     let _ = request_reply(
                         connection,
                         device,

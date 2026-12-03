@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use farol_core::ids::DeviceId;
 use farol_core::protocol::Permissions;
-use farol_core::session_proto::VideoCodec;
+use farol_core::session_proto::{MonitorInfo, SharedFile, VideoCodec};
 
-use crate::engine::{ConnectParams, EngineEvent, PathKind};
+use crate::engine::{ConnectParams, EngineEvent, PathKind, RecordingEvent, TransferEvent};
 use crate::recents::Recent;
 
 /// Campos da tela inicial (texto livre ate validar).
@@ -44,6 +44,10 @@ pub struct ConnectForm {
     pub fps: u8,
     /// Taxa (kbps).
     pub bitrate_kbps: u32,
+    /// Pedir a permissao de modo privacidade (fora de `full`).
+    pub want_privacy: bool,
+    /// Pedir a permissao de gravacao (fora de `full`).
+    pub want_record: bool,
 }
 
 impl Default for ConnectForm {
@@ -64,6 +68,8 @@ impl Default for ConnectForm {
             codec: VideoCodec::H264,
             fps: 30,
             bitrate_kbps: 4000,
+            want_privacy: false,
+            want_record: false,
         }
     }
 }
@@ -144,7 +150,45 @@ impl ConnectForm {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps,
             openh264_lib,
+            permissions: self.permissions(),
+            video: true,
+            monitor: None,
+            wake: None,
         })
+    }
+
+    /// Permissoes pedidas: `full` + as opcionais marcadas (o consentimento do
+    /// host mostra exatamente esta lista).
+    pub fn permissions(&self) -> Permissions {
+        Permissions {
+            privacy: self.want_privacy,
+            record: self.want_record,
+            ..Permissions::FULL
+        }
+    }
+
+    /// Parametros de uma sessao curta so para Wake-on-LAN pelo agente `via`
+    /// (mesmo servidor e TLS do formulario; pede apenas `wake`).
+    pub fn wake_params(
+        &self,
+        data_dir: &Path,
+        via: &str,
+        mac: &str,
+        target: Option<String>,
+    ) -> Result<ConnectParams, Vec<String>> {
+        let form = ConnectForm {
+            target: via.to_string(),
+            ..self.clone()
+        };
+        let mut p = form.validate(data_dir, None)?;
+        p.permissions = Permissions {
+            wake: true,
+            ..Permissions::NONE
+        };
+        p.video = false;
+        p.no_p2p = true;
+        p.wake = Some((mac.to_string(), target));
+        Ok(p)
     }
 
     /// Preenche a partir de uma conexao lembrada (sem segredos).
@@ -194,6 +238,84 @@ pub enum Screen {
     Ended(String, bool),
 }
 
+/// Estado do modo privacidade devolvido pelo host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyState {
+    /// Ativo?
+    pub enabled: bool,
+    /// Tela local coberta.
+    pub screen_hidden: bool,
+    /// Entrada local bloqueada.
+    pub input_blocked: bool,
+    /// Segundos ate expirar.
+    pub expires_in_secs: u32,
+    /// Detalhe do host.
+    pub detail: String,
+}
+
+/// Gravacao local (`.frec`) no controlador.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingState {
+    /// Arquivo quando iniciou, `None` sem gravacao.
+    pub path: Option<PathBuf>,
+    /// Quadros.
+    pub frames: u64,
+    /// Bytes de video.
+    pub bytes: u64,
+    /// Duracao (ms).
+    pub duration_ms: u64,
+    /// Motivo da falha, se falhou.
+    pub failed: Option<String>,
+}
+
+/// Mensagem de chat da sessao.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    /// Remetente.
+    pub sender: String,
+    /// Texto.
+    pub text: String,
+    /// Horario (Unix, ms).
+    pub timestamp_ms: u64,
+}
+
+/// Transferencia de arquivo (envio ou download) conhecida.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransferState {
+    /// Id local.
+    pub id: u64,
+    /// Nome.
+    pub name: String,
+    /// Tamanho (bytes).
+    pub size: u64,
+    /// Confirmado/recebido (bytes).
+    pub done: u64,
+    /// `true` = envio, `false` = download.
+    pub upload: bool,
+    /// Arquivo local (download concluido).
+    pub path: Option<PathBuf>,
+    /// Motivo da falha, se falhou.
+    pub error: Option<String>,
+}
+
+/// Lista da pasta compartilhada do host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteFilesState {
+    /// Arquivos listados.
+    pub files: Vec<SharedFile>,
+    /// Observacao do host.
+    pub detail: String,
+}
+
+/// Resultado do Wake-on-LAN.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeState {
+    /// Enviado?
+    pub sent: bool,
+    /// Detalhe.
+    pub detail: String,
+}
+
 /// Dados da barra de status da sessao.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionView {
@@ -217,6 +339,22 @@ pub struct SessionView {
     pub permissions: Option<Permissions>,
     /// Avisos (negacoes etc.).
     pub notices: Vec<String>,
+    /// Estado do modo privacidade devolvido pelo host.
+    pub privacy: Option<PrivacyState>,
+    /// Gravacao local (`.frec`): caminho, frames, bytes, duracao ou falha.
+    pub recording: Option<RecordingState>,
+    /// Mensagens de chat da sessao.
+    pub chat: Vec<ChatMessage>,
+    /// Ultima transferencia conhecida (envio ou download).
+    pub transfer: Option<TransferState>,
+    /// Lista da pasta compartilhada do host.
+    pub remote_files: Option<RemoteFilesState>,
+    /// Monitores do host.
+    pub monitors: Vec<MonitorInfo>,
+    /// Monitor ativo da sessao.
+    pub active_monitor: Option<u32>,
+    /// Resultado do Wake-on-LAN.
+    pub wake: Option<WakeState>,
 }
 
 /// Maquina de telas.
@@ -304,6 +442,161 @@ impl Flow {
                     .notices
                     .push(format!("permissao negada pelo host: {a}"));
             }
+            EngineEvent::Privacy {
+                enabled,
+                screen_hidden,
+                input_blocked,
+                expires_in_secs,
+                detail,
+            } => {
+                self.view.privacy = Some(PrivacyState {
+                    enabled,
+                    screen_hidden,
+                    input_blocked,
+                    expires_in_secs,
+                    detail,
+                });
+            }
+            EngineEvent::Recording(rec) => {
+                self.view.recording = Some(match rec {
+                    RecordingEvent::Started { path } => RecordingState {
+                        path: Some(path),
+                        frames: 0,
+                        bytes: 0,
+                        duration_ms: 0,
+                        failed: None,
+                    },
+                    RecordingEvent::Progress { frames } => RecordingState {
+                        path: self.view.recording.as_ref().and_then(|r| r.path.clone()),
+                        frames,
+                        bytes: self.view.recording.as_ref().map(|r| r.bytes).unwrap_or(0),
+                        duration_ms: self
+                            .view
+                            .recording
+                            .as_ref()
+                            .map(|r| r.duration_ms)
+                            .unwrap_or(0),
+                        failed: None,
+                    },
+                    RecordingEvent::Stopped {
+                        path,
+                        frames,
+                        bytes,
+                        duration_ms,
+                    } => RecordingState {
+                        path: Some(path),
+                        frames,
+                        bytes,
+                        duration_ms,
+                        failed: None,
+                    },
+                    RecordingEvent::Failed(f) => RecordingState {
+                        path: None,
+                        frames: 0,
+                        bytes: 0,
+                        duration_ms: 0,
+                        failed: Some(f),
+                    },
+                });
+            }
+            EngineEvent::Chat {
+                sender,
+                text,
+                timestamp_ms,
+            } => {
+                self.view.chat.push(ChatMessage {
+                    sender,
+                    text,
+                    timestamp_ms,
+                });
+            }
+            EngineEvent::Transfer(t) => {
+                self.view.transfer = Some(match t {
+                    TransferEvent::Started {
+                        id,
+                        name,
+                        size,
+                        upload,
+                    } => TransferState {
+                        id,
+                        name,
+                        size,
+                        done: 0,
+                        upload,
+                        path: None,
+                        error: None,
+                    },
+                    TransferEvent::Progress { id, done } => TransferState {
+                        id,
+                        name: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default(),
+                        size: self.view.transfer.as_ref().map(|t| t.size).unwrap_or(0),
+                        done,
+                        upload: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.upload)
+                            .unwrap_or(false),
+                        path: self.view.transfer.as_ref().and_then(|t| t.path.clone()),
+                        error: None,
+                    },
+                    TransferEvent::Done { id, path } => TransferState {
+                        id,
+                        name: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default(),
+                        size: self.view.transfer.as_ref().map(|t| t.size).unwrap_or(0),
+                        done: self.view.transfer.as_ref().map(|t| t.size).unwrap_or(0),
+                        upload: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.upload)
+                            .unwrap_or(false),
+                        path,
+                        error: None,
+                    },
+                    TransferEvent::Failed { id, error } => TransferState {
+                        id,
+                        name: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default(),
+                        size: self.view.transfer.as_ref().map(|t| t.size).unwrap_or(0),
+                        done: self.view.transfer.as_ref().map(|t| t.done).unwrap_or(0),
+                        upload: self
+                            .view
+                            .transfer
+                            .as_ref()
+                            .map(|t| t.upload)
+                            .unwrap_or(false),
+                        path: self.view.transfer.as_ref().and_then(|t| t.path.clone()),
+                        error: Some(error),
+                    },
+                });
+            }
+            EngineEvent::RemoteFiles { files, detail } => {
+                self.view.remote_files = Some(RemoteFilesState { files, detail });
+            }
+            EngineEvent::Monitors(monitors) => {
+                self.view.monitors = monitors;
+            }
+            EngineEvent::ActiveMonitor(monitor_id) => {
+                self.view.active_monitor = Some(monitor_id);
+            }
+            EngineEvent::WakeResult { sent, detail } => {
+                self.view.wake = Some(WakeState { sent, detail });
+            }
             EngineEvent::Rtt(ms) => self.view.rtt_ms = Some(ms),
             EngineEvent::Ended { error } => {
                 self.screen = match error {
@@ -378,6 +671,23 @@ mod tests {
         let p = f.validate(dir, None).unwrap();
         assert_eq!(p.password.as_deref(), Some("segredo"));
         assert_eq!(p.totp.as_deref(), Some("123456"));
+        // permissoes: full por padrao; privacidade/gravacao so se marcadas
+        assert!(!p.permissions.privacy && !p.permissions.record && p.permissions.input);
+        let f = ConnectForm {
+            want_privacy: true,
+            want_record: true,
+            ..valid()
+        };
+        let p = f.validate(dir, None).unwrap();
+        assert!(p.permissions.privacy && p.permissions.record && !p.permissions.wake);
+        // sessao de Wake-on-LAN: so `wake`, sem video
+        let via = valid().target;
+        let w = valid()
+            .wake_params(dir, &via, "AA:BB:CC:DD:EE:F0", None)
+            .unwrap();
+        assert!(w.permissions.wake && !w.permissions.view && !w.video);
+        assert_eq!(w.wake.unwrap().0, "AA:BB:CC:DD:EE:F0");
+        assert!(valid().wake_params(dir, "nao-e-id", "x", None).is_err());
     }
 
     #[test]
@@ -448,6 +758,67 @@ mod tests {
             error: Some("recusado".into()),
         });
         assert_eq!(f.screen, Screen::Ended("recusado".into(), false));
+    }
+
+    #[test]
+    fn fluxo_recursos_sessao_eventos_atualizam_estado() {
+        let mut f = Flow::default();
+        f.start();
+        f.on_event(EngineEvent::Privacy {
+            enabled: true,
+            screen_hidden: true,
+            input_blocked: true,
+            expires_in_secs: 60,
+            detail: "janela exclusa".into(),
+        });
+        let p = f.view.privacy.clone().expect("privacidade");
+        assert!(p.enabled && p.screen_hidden && p.input_blocked && p.expires_in_secs == 60);
+
+        f.on_event(EngineEvent::Recording(RecordingEvent::Started {
+            path: PathBuf::from("/tmp/sessao.frec"),
+        }));
+        assert_eq!(
+            f.view.recording.as_ref().unwrap().path,
+            Some(PathBuf::from("/tmp/sessao.frec"))
+        );
+        f.on_event(EngineEvent::Recording(RecordingEvent::Progress {
+            frames: 3,
+        }));
+        assert_eq!(f.view.recording.as_ref().unwrap().frames, 3);
+        f.on_event(EngineEvent::Recording(RecordingEvent::Stopped {
+            path: PathBuf::from("/tmp/sessao.frec"),
+            frames: 5,
+            bytes: 120,
+            duration_ms: 200,
+        }));
+        assert_eq!(f.view.recording.as_ref().unwrap().frames, 5);
+        assert_eq!(f.view.recording.as_ref().unwrap().bytes, 120);
+
+        f.on_event(EngineEvent::Chat {
+            sender: "HOST".into(),
+            text: "oi".into(),
+            timestamp_ms: 42,
+        });
+        assert_eq!(f.view.chat.len(), 1);
+        assert_eq!(f.view.chat[0].text, "oi");
+
+        f.on_event(EngineEvent::Transfer(TransferEvent::Failed {
+            id: 7,
+            error: "host nao concedeu".into(),
+        }));
+        assert_eq!(
+            f.view.transfer.as_ref().unwrap().error.as_deref(),
+            Some("host nao concedeu")
+        );
+
+        f.on_event(EngineEvent::Monitors(Vec::new()));
+        f.on_event(EngineEvent::ActiveMonitor(1));
+        assert_eq!(f.view.active_monitor, Some(1));
+        f.on_event(EngineEvent::WakeResult {
+            sent: true,
+            detail: "magic packet enviado".into(),
+        });
+        assert!(f.view.wake.as_ref().unwrap().sent);
     }
 
     #[test]
