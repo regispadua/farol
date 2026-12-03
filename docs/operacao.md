@@ -166,6 +166,27 @@ farol-client --connect <ID> ... --test-screen --codec h264 --frames 30 --fps 30 
 - `cargo run -p farol-capture --example probe -- auto 5` diagnostica a captura
   sem rede e sem gravar imagem.
 
+## 6b. Privacidade, gravacao e Wake-on-LAN
+
+```sh
+# host: libera as acoes sensiveis (fora de `full`)
+farol-agent ... --grant full,privacy,record,wake [--privacy-block-input]
+
+# controlador
+farol-client --connect <ID> ... --privacy --privacy-lease 120
+farol-client --connect <ID> ... --test-screen --frames 300 --record sessao.frec
+farol-client --verify-recording sessao.frec --export-h264 sessao.h264
+farol-client --wol-add pc-sala --wol-mac AA:BB:CC:DD:EE:FF --wol-target 192.168.0.255 --wol-via <ID-agente>
+farol-client --wol-list
+farol-client --wake pc-sala            # pelo agente em `via`, ou local se nao houver
+```
+
+- `--privacy-block-input` exige o agente elevado; sem isso o host avisa
+  `entrada local NAO bloqueada`.
+- Gravacoes nao sao cifradas: guarde em disco cifrado e defina retencao (LGPD).
+- WOL so atravessa a rede local do agente que envia; o alvo precisa de WOL ligado na
+  BIOS/placa e, em Wi-Fi, raramente funciona.
+
 ## 7. Estado de validacao
 
 | Item | Validado | Como |
@@ -185,3 +206,9 @@ farol-client --connect <ID> ... --test-screen --codec h264 --frames 30 --fps 30 
 | Fallbacks de midia (bruto, VP9 -> H.264, OpenH264 ausente -> bruto) | sim | E2E `tests/fase8_midia.rs` |
 | Captura wlr-screencopy / X11 | **nao** (so compilado) | sem ambiente Linux nesta validacao |
 | Binario OpenH264 da Cisco (`--openh264-lib`) | **nao** | binario nao baixado nesta validacao |
+| Transporte binario v3 (relay QUIC, P2P, WSS) | sim | unitarios `farol-core` + E2E `tests/fase9_backend.rs` |
+| Modo privacidade: janela fora da captura (Windows 11), prazo, negacao e auditoria | sim | unitario `farol-agent` (controle negativo DXGI) + E2E headless |
+| Modo privacidade com `BlockInput` (agente elevado) / no Linux | **nao** | nao executado elevado; Linux nao implementado |
+| Gravacao `.frec` selada, verificacao, exportacao, adulteracao | sim | unitarios `farol-core` + E2E |
+| Wake-on-LAN pelo agente e local (receptor UDP em loopback), politica de destino | sim | unitarios + E2E |
+| Wake-on-LAN acordando maquina fisica por broadcast | **nao** | sem maquina alvo nesta validacao |

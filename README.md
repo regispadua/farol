@@ -55,7 +55,7 @@ O que esta **implementado e validado** em Rust puro (sem captura, GUI ou codecs
 nativos) neste ciclo:
 
 - Identidade Ed25519, envelope de controle e handshake com chave hibrida
-  X25519 + ML-KEM-768 (`PROTOCOL_VERSION=2`).
+  X25519 + ML-KEM-768 (`PROTOCOL_VERSION=3`, com `relay` e midia em formato binario).
 - Servidor de sinalizacao com registro de IDs, relay e handshake, com teste E2E
   de dois processos.
 - Transferencia de arquivo ponta a ponta (chunks, `FileAck`, SHA-256) com teste
@@ -68,6 +68,11 @@ update no cliente.
 
 Captura e codec (Fase 2, ver [docs/midia.md](docs/midia.md)): DXGI/GDI + H.264
 validados no Windows 11 ponta a ponta; wlr-screencopy/X11 so compilados.
+
+Refinamento de backend (Fase 6): modo privacidade (Windows, janela fora da captura),
+gravacao local selada (`.frec`) e Wake-on-LAN, com permissoes proprias e auditoria;
+validados em unitarios e E2E (`tests/fase9_backend.rs`). Bloqueio de entrada local,
+privacidade no Linux e WOL em rede fisica nao validados.
 
 O que **nao** esta implementado: VP9 e codecs por hardware, captura Wayland via
 portal (GNOME/KDE), injecao de entrada testada, GUI do controlador e instaladores.
@@ -106,7 +111,7 @@ cargo run -p farol-server -- --bind 127.0.0.1:47800
 | 3 | Arquivos, clipboard, chat | em andamento (arquivos ok; clipboard/chat pendentes) |
 | 4 | Acesso nao assistido, 2FA, auditoria | entregue e testado (Rust puro); cofre DPAPI validado, Secret Service so compilado; GUI pendente |
 | 5 | Quadro de avisos, atualizacao assinada, fallback WSS 443, instaladores | avisos, updates (download HTTPS, aplicar/reverter com `farol-update`), WSS 443 com TLS verificado entregues e testados; 443 no Linux documentada (nao validada); instaladores pendentes |
-| 6 | Wayland, multi-monitor, modo privacidade, gravacao | planejado |
+| 6 | Wayland, multi-monitor, modo privacidade, gravacao, Wake-on-LAN | backend de privacidade (Windows), gravacao e WOL entregues e testados; Wayland portal, multi-monitor e GUI pendentes |
 
 ## Seguranca
 

@@ -49,7 +49,16 @@ impl Envelope {
 
     /// Serializa para envio.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(self)?;
+        let bytes = match &self.message {
+            // v3: relay em binario (payload ja cifrado vai cru, sem JSON)
+            Message::Relay {
+                session,
+                from,
+                seq,
+                payload,
+            } => crate::wire::encode_relay(self.protocol, session, from, *seq, payload),
+            _ => serde_json::to_vec(self)?,
+        };
         if bytes.len() > MAX_CONTROL_FRAME {
             return Err(Error::Malformed("frame de controle grande demais".into()));
         }
@@ -60,6 +69,18 @@ impl Envelope {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_CONTROL_FRAME {
             return Err(Error::Malformed("frame de controle grande demais".into()));
+        }
+        if crate::wire::is_binary_relay(bytes) {
+            let r = crate::wire::decode_relay(bytes)?;
+            return Ok(Self {
+                protocol: r.protocol,
+                message: Message::Relay {
+                    session: r.session,
+                    from: r.from,
+                    seq: r.seq,
+                    payload: r.payload,
+                },
+            });
         }
         Ok(serde_json::from_slice(bytes)?)
     }
@@ -243,6 +264,15 @@ pub struct Permissions {
     pub files: bool,
     /// Conversar no chat da sessao.
     pub chat: bool,
+    /// Ativar o modo privacidade no host (Fase 6). Sensivel: fora de `full`.
+    #[serde(default)]
+    pub privacy: bool,
+    /// Gravar a sessao localmente no controlador (Fase 6). Fora de `full`.
+    #[serde(default)]
+    pub record: bool,
+    /// Pedir ao host um magic packet Wake-on-LAN na rede dele (Fase 6). Fora de `full`.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 impl Permissions {
@@ -253,6 +283,9 @@ impl Permissions {
         clipboard: false,
         files: false,
         chat: true,
+        privacy: false,
+        record: false,
+        wake: false,
     };
 
     /// Todas as permissoes de controle interativo.
@@ -262,6 +295,21 @@ impl Permissions {
         clipboard: true,
         files: true,
         chat: true,
+        privacy: false,
+        record: false,
+        wake: false,
+    };
+
+    /// Tudo, inclusive as permissoes sensiveis da Fase 6.
+    pub const ALL: Self = Self {
+        view: true,
+        input: true,
+        clipboard: true,
+        files: true,
+        chat: true,
+        privacy: true,
+        record: true,
+        wake: true,
     };
 }
 

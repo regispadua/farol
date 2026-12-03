@@ -1,8 +1,9 @@
 # Protocolo Farol (rascunho)
 
-Versao: 2 (rascunho; chave hibrida X25519 + ML-KEM-768 entregue no protocolo)
+Versao: 3 (rascunho; v2 trouxe a chave hibrida X25519 + ML-KEM-768, v3 o `relay` e a
+midia em formato binario)
 Transporte: QUIC, ALPN `farol/1`, porta padrao UDP 47800
-Codificacao de controle: JSON UTF-8, um envelope por frame
+Codificacao de controle: JSON UTF-8, um envelope por frame; `relay` em binario (secao 2b)
 
 > Este documento pode mudar ate a primeira versao estavel. Mudancas
 > incompativeis sobem o campo `protocol` do envelope.
@@ -37,7 +38,41 @@ primeira chave vista para aquele endereco) ou recebe a chave por configuracao.
 - `protocol`: versao do remetente. O receptor recusa qualquer valor diferente
   do seu (`ProtocolVersion`).
 - `message.t`: discriminante da mensagem.
-- Frame maximo de controle: 64 KiB. Midia nao passa por este canal.
+- Frame maximo de controle: 64 KiB (prefixo de 4 bytes com o tamanho).
+
+## 2b. Formatos binarios (v3)
+
+Inteiros em big-endian. Um JSON sempre comeca por `{`, entao o prefixo de dois
+bytes distingue os formatos; na leitura o JSON antigo continua aceito, mas um par
+v2 e recusado pela versao (`VERSION`) antes de qualquer sessao.
+
+**Envelope `relay`** (lido pelo servidor, que so encaminha):
+
+```text
+"FR" | formato u8 = 1 | tipo u8 = 1 | protocolo u16 | sessao[16] | origem[16] | seq u64 | payload
+```
+
+Cabecalho de 46 bytes; `payload` e o texto cifrado ChaCha20-Poly1305 da sessao
+(tag de 16 bytes), com `seq` como contador do nonce. Formato ou tipo desconhecido
+e recusado. Vale igual no relay do servidor, no QUIC direto P2P e no WSS (que
+tunela os datagramas QUIC).
+
+**Midia dentro da cifra** (so as pontas leem):
+
+```text
+"FS" | formato u8 = 1 | tipo u8 | campos fixos | dados
+tipo 1 video_chunk: frame_id u64 | monitor u32 | largura u32 | altura u32 | codec u8 |
+                    keyframe u8 | indice u32 | total u32 | total_len u64 | sha256[32] | dados
+tipo 2 audio_chunk: stream_id u64 | offset u64 | dados
+tipo 3 file_chunk : transfer_id u64 | offset u64 | dados
+codec: 0 = raw_bgra, 1 = vp9, 2 = h264
+```
+
+`video_chunk` leva ate 60 KiB de dados (`VIDEO_CHUNK_MAX`); quadro de ate 64 MiB;
+`total` tem de ser `ceil(total_len / 60 KiB)` e o SHA-256 do quadro inteiro e
+conferido na remontagem. As demais mensagens de sessao seguem em JSON (dentro da
+cifra). Medido no teste `overhead_binario_menor_que_um_por_cento`: quadro de
+200 000 B ocupa 200 560 B no fio (0,28%); no JSON v2 eram 2 146 100 B.
 
 ## 3. Mensagens
 
@@ -52,7 +87,7 @@ primeira chave vista para aquele endereco) ou recebe a chave por configuracao.
 | `connect_accept` | host -> servidor | `session` | host aceitou |
 | `connect_reject` | host -> servidor | `session`, `reason` | host recusou |
 | `session_ready` | servidor -> ambos | `session`, `peer`, `peer_key`, `role`, `relay?`, `peer_candidates`, `punch?` | sessao pronta |
-| `relay` | qualquer -> servidor -> par | `session`, `from`, `seq`, `payload` | frame opaco repassado |
+| `relay` | qualquer -> servidor -> par | `session`, `from`, `seq`, `payload` | frame opaco repassado (binario no v3, secao 2b) |
 | `ping` | qualquer | `nonce: u64` | manter vivo |
 | `pong` | qualquer | `nonce: u64` | resposta |
 | `bye` | qualquer | `session`, `reason` | encerrar |
@@ -60,8 +95,11 @@ primeira chave vista para aquele endereco) ou recebe a chave por configuracao.
 
 ### Permissoes
 
-`permissions`: `view`, `input`, `clipboard`, `files`, `chat`. O host concede um
-subconjunto; o controlador so usa o que recebeu.
+`permissions`: `view`, `input`, `clipboard`, `files`, `chat` e, desde o v3,
+`privacy`, `record`, `wake` (ausentes = `false`). O host concede um subconjunto; o
+controlador so usa o que recebeu. No `--grant` do host, `full` cobre as cinco
+primeiras; as tres sensiveis precisam ser listadas (`full,privacy,record,wake`) ou
+`all`.
 
 ### Codigos de erro
 
@@ -191,7 +229,7 @@ Mensagens de sessao (dentro do tunel E2E, como todas as outras):
 |---|---|---|---|
 | `quality_config` | controlador -> host | `max_fps`, `bitrate_kbps`, `codec` (`h264`, `raw_bgra`, `vp9`), `frames` | pede video; `frames` ausente = 1 (clientes antigos); 0 = continuo por ate 60 s, renovado por novo `quality_config` |
 | `media_info` | host -> controlador | `capture`, `capture_notes[]`, `encoder`, `codec`, `fallback?` | o que foi aberto de fato e por que o codec difere do pedido |
-| `video_chunk` | host -> controlador | `frame_id`, `width`, `height`, `codec`, `keyframe`, `index`, `total`, `total_len`, `sha256`, `data` (<= 4 KiB) | fragmento de um quadro |
+| `video_chunk` | host -> controlador | `frame_id`, `width`, `height`, `codec`, `keyframe`, `index`, `total`, `total_len`, `sha256`, `data` (<= 60 KiB) | fragmento de um quadro (binario no v3, secao 2b) |
 
 - H.264: Annex B (OpenH264), I420 BT.601 faixa limitada, dimensoes pares. O primeiro
   quadro de cada pipeline e IDR; o receptor descarta P ate o primeiro IDR.
@@ -199,6 +237,40 @@ Mensagens de sessao (dentro do tunel E2E, como todas as outras):
 - `vp9` e reservado: o host atual responde com H.264 (ou bruto) e explica em `fallback`.
   O rotulo `codec` de cada fragmento e sempre o do bitstream real.
 - Um stream QUIC por fragmento; os fragmentos de um quadro em paralelo, quadros em ordem.
+
+## 5e. Privacidade, gravacao e Wake-on-LAN (Fase 6, backend implementado e testado)
+
+| `type` | Direcao | Campos | Permissao | Uso |
+|---|---|---|---|---|
+| `privacy_mode` | controlador -> host | `enabled`, `lease_secs` (padrao 60, max 600) | `privacy` | liga/renova ou desliga |
+| `privacy_status` | host -> controlador | `enabled`, `screen_hidden`, `input_blocked`, `expires_in_secs`, `detail` | - | estado real aplicado (tambem enviado quando o prazo vence) |
+| `recording_notice` | controlador -> host | `active` | `record` | aviso de inicio/fim de gravacao local |
+| `recording_ack` | host -> controlador | `active` | - | registrado na auditoria |
+| `wake_on_lan` | controlador -> host | `mac`, `target?` (`ip[:porta]`, padrao `255.255.255.255:9`) | `wake` | host envia o magic packet na rede dele |
+| `wake_result` | host -> controlador | `sent`, `detail` | - | resultado (ou motivo da recusa) |
+
+- Sem a permissao o host responde `permission_denied { action }` e audita; com ela,
+  audita `privacy_changed`, `recording_changed` ou `wake_requested`.
+- Privacidade: uma sessao por vez; sem renovacao, o host desliga ao fim do prazo.
+- `wake_on_lan`: o host so envia para IPv4 privado (RFC 1918), loopback, link-local ou
+  broadcast; MAC nulo, broadcast ou multicast e recusado. Magic packet: 6 x `0xFF` +
+  16 x MAC (102 bytes).
+
+### Arquivo de gravacao `.frec` (local, no controlador)
+
+```text
+"FAROLREC" | formato u16 = 1 | registros...
+registro: tipo u8 | t_ms u64 | tamanho u32 | dados | elo[32]
+elo = SHA-256("farol-rec-v1\0" || elo_anterior || tipo || t_ms || tamanho || dados)   (anterior do 1o = zeros)
+tipos: 1 cabecalho JSON (sessao, gravador, chave do gravador, host, inicio, versao)
+       2 media_info JSON
+       3 quadro: codec u8 | keyframe u8 | largura u32 | altura u32 | frame_id u64 | bitstream
+       0xFE fim JSON (quadros, bytes, duracao)
+selo : 0xFF | Ed25519(identidade do gravador, "farol-rec-sig-v1\0" || ultimo elo)
+```
+
+Sem selo = gravacao interrompida (o verificador aceita a parte integra e avisa);
+qualquer byte alterado, registro removido/reordenado ou dado depois do selo e recusado.
 
 ## 6. Keepalive e expiracao
 
@@ -222,8 +294,9 @@ Mensagens de sessao (dentro do tunel E2E, como todas as outras):
 
 ## 9. Pendencias
 
-- Formato binario de midia (hoje `video_chunk` em JSON dentro do `relay`; funcional, com
-  expansao de varias vezes sobre o bitstream).
+- Formato binario de midia: **entregue no v3** (secao 2b). Proximo passo de desempenho:
+  stream QUIC continuo por pipeline de video (hoje um stream por fragmento) e
+  datagramas para quadros descartaveis.
 - Hole punching: entregue (secao 5c); falta validar NAT real e IPv6.
 - Formato do `payload` criptografado do relay (nonce, contador, AEAD).
 - Troca de chaves hibrida X25519 + ML-KEM-768: entregue no protocolo

@@ -7,6 +7,7 @@ mod identity_store;
 mod linux_media;
 #[allow(dead_code)]
 mod media;
+mod privacy;
 mod video;
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
@@ -120,6 +121,11 @@ struct Args {
     #[arg(long)]
     headless: bool,
 
+    /// No modo privacidade, tenta bloquear teclado/mouse locais (Windows,
+    /// `BlockInput`; exige processo elevado; Ctrl+Alt+Del sempre libera).
+    #[arg(long)]
+    privacy_block_input: bool,
+
     /// Hash PHC Argon2id da senha de acesso nao assistido (gere com
     /// `--hash-password`). Com ele, ofertas sao aceitas sem prompt, mas a
     /// sessao so libera algo apos senha (e TOTP, se configurado) no tunel E2E.
@@ -135,8 +141,8 @@ struct Args {
     #[arg(long = "allow-device")]
     allow_device: Vec<String>,
 
-    /// Teto de permissoes por sessao: lista de view,input,clipboard,files,chat
-    /// ou `full`/`none`.
+    /// Teto de permissoes por sessao: lista de view,input,clipboard,files,chat,
+    /// privacy,record,wake ou `full` (sem privacy/record/wake), `all`, `none`.
     #[arg(long, default_value = "full")]
     grant: String,
 
@@ -257,6 +263,7 @@ async fn main() -> Result<()> {
     }
 
     if args.register {
+        privacy::configure(args.privacy_block_input);
         video::configure(video::MediaSettings {
             capture: args.capture,
             monitor: args.monitor,
@@ -1037,7 +1044,96 @@ async fn end_locked_session(
     ctx.sessions.write().await.remove(&session);
     drop_p2p(session);
     video::stop(session);
+    if crate::privacy::disable(session).is_some() {
+        ctx.audit(farol_core::access::AuditEvent::PrivacyChanged {
+            session: session.to_string(),
+            peer: "-".into(),
+            enabled: false,
+            screen_hidden: false,
+            input_blocked: false,
+            detail: "sessao encerrada".into(),
+        });
+    }
     Ok(())
+}
+
+/// Controlador da sessao (para auditoria).
+async fn session_peer(ctx: &access_ctx::AccessCtx, session: farol_core::ids::SessionId) -> String {
+    ctx.sessions
+        .read()
+        .await
+        .get(&session)
+        .map(|a| a.peer.to_string())
+        .unwrap_or_default()
+}
+
+/// Wake-on-LAN pedido por uma sessao: so destinos de rede local.
+/// Devolve (enviado, destino, detalhe).
+fn wake_on_lan(mac: &str, target: Option<&str>) -> (bool, String, String) {
+    let target_addr = match target {
+        Some(t) => match farol_core::wol::parse_target(t) {
+            Ok(a) => a,
+            Err(e) => return (false, t.to_string(), e.to_string()),
+        },
+        None => farol_core::wol::DEFAULT_TARGET,
+    };
+    let target_s = target_addr.to_string();
+    let mac = match mac.parse::<farol_core::wol::MacAddr>() {
+        Ok(m) => m,
+        Err(e) => return (false, target_s, e.to_string()),
+    };
+    if let Err(e) = farol_core::wol::host_may_send_to(target_addr) {
+        return (
+            false,
+            target_s,
+            format!("recusado pela politica do host: {e}"),
+        );
+    }
+    match farol_net::wol::send(mac, target_addr) {
+        Ok(n) => (true, target_s, format!("magic packet de {n} bytes enviado")),
+        Err(e) => (false, target_s, format!("falha no envio: {e:#}")),
+    }
+}
+
+/// Encerra o modo privacidade vencido e avisa a sessao.
+fn spawn_privacy_expiry(
+    conn: quinn::Connection,
+    device: farol_core::ids::DeviceId,
+    sessions: std::sync::Arc<Ciphers>,
+    ctx: std::sync::Arc<access_ctx::AccessCtx>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let Some(session) = crate::privacy::expire_now() else {
+                continue;
+            };
+            println!("privacidade: sessao={session} prazo vencido, tela local liberada");
+            ctx.audit(farol_core::access::AuditEvent::PrivacyChanged {
+                session: session.to_string(),
+                peer: session_peer(&ctx, session).await,
+                enabled: false,
+                screen_hidden: false,
+                input_blocked: false,
+                detail: "prazo vencido".into(),
+            });
+            let _ = send_to_session(
+                &conn,
+                device,
+                session,
+                &sessions,
+                &farol_core::session_proto::SessionMessage::PrivacyStatus {
+                    enabled: false,
+                    screen_hidden: false,
+                    input_blocked: false,
+                    expires_in_secs: 0,
+                    detail: "prazo vencido".into(),
+                },
+            )
+            .await;
+        }
+    });
 }
 
 /// Fase 4: so deixa passar mensagens de sessoes autenticadas e com permissao.
@@ -1113,6 +1209,12 @@ async fn listen_loop(
     > = Default::default();
     let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::unbounded_channel();
     let _ = P2P_EVENTS.set(p2p_tx);
+    spawn_privacy_expiry(
+        connection.clone(),
+        identity.public_key().device_id(),
+        sessions.clone(),
+        ctx.clone(),
+    );
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -1570,6 +1672,72 @@ async fn handle_server_stream(
                                 Err(err) => tracing::warn!(%err, "falha ao gravar arquivo"),
                             }
                         }
+                    }
+                    farol_core::session_proto::SessionMessage::PrivacyMode {
+                        enabled,
+                        lease_secs,
+                    } => {
+                        let applied = if enabled {
+                            crate::privacy::enable(session, lease_secs, headless)
+                        } else {
+                            crate::privacy::disable(session)
+                                .unwrap_or_else(|| crate::privacy::status(session))
+                        };
+                        println!(
+                            "privacidade: sessao={session} pedido={enabled} ativo={} tela_oculta={} entrada_bloqueada={} ({})",
+                            applied.enabled,
+                            applied.screen_hidden,
+                            applied.input_blocked,
+                            applied.detail
+                        );
+                        ctx.audit(farol_core::access::AuditEvent::PrivacyChanged {
+                            session: session.to_string(),
+                            peer: session_peer(ctx, session).await,
+                            enabled: applied.enabled,
+                            screen_hidden: applied.screen_hidden,
+                            input_blocked: applied.input_blocked,
+                            detail: format!("pedido={enabled}: {}", applied.detail),
+                        });
+                        send_to_session(conn, device, session, sessions, &applied.to_message())
+                            .await?;
+                    }
+                    farol_core::session_proto::SessionMessage::RecordingNotice { active } => {
+                        println!("gravacao: sessao={session} controlador gravando={active}");
+                        ctx.audit(farol_core::access::AuditEvent::RecordingChanged {
+                            session: session.to_string(),
+                            peer: session_peer(ctx, session).await,
+                            active,
+                        });
+                        send_to_session(
+                            conn,
+                            device,
+                            session,
+                            sessions,
+                            &farol_core::session_proto::SessionMessage::RecordingAck { active },
+                        )
+                        .await?;
+                    }
+                    farol_core::session_proto::SessionMessage::WakeOnLan { mac, target } => {
+                        let (sent, target_s, detail) = wake_on_lan(&mac, target.as_deref());
+                        println!(
+                            "wol: sessao={session} mac={mac} destino={target_s} enviado={sent} ({detail})"
+                        );
+                        ctx.audit(farol_core::access::AuditEvent::WakeRequested {
+                            session: session.to_string(),
+                            peer: session_peer(ctx, session).await,
+                            mac: mac.clone(),
+                            target: target_s,
+                            sent,
+                            detail: detail.clone(),
+                        });
+                        send_to_session(
+                            conn,
+                            device,
+                            session,
+                            sessions,
+                            &farol_core::session_proto::SessionMessage::WakeResult { sent, detail },
+                        )
+                        .await?;
                     }
                     farol_core::session_proto::SessionMessage::FileAck {
                         transfer_id,

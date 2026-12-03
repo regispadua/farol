@@ -9,8 +9,15 @@ use sha2::{Digest, Sha256};
 use crate::crypto::SignatureBytes;
 use crate::error::Result;
 
-/// Bytes de dados por `VideoChunk`/`FileChunk`, conservador para JSON + `Relay` + cifra + `Envelope` < 64 KiB.
+/// Bytes de dados por `FileChunk`/`AudioChunk` (herdado do v2).
 pub const CHUNK_DATA_MAX: usize = 4096;
+
+/// Bytes de dados por `VideoChunk` no formato binario v3: cabecalho de midia
+/// (74) + tag da cifra (16) + relay binario (46) + dados cabem em 64 KiB.
+pub const VIDEO_CHUNK_MAX: usize = 60 * 1024;
+
+/// Maior quadro de video aceito na remontagem (protege a memoria do receptor).
+pub const MAX_VIDEO_FRAME: u64 = 64 * 1024 * 1024;
 
 /// Codec de video negociado na sessao.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,6 +129,15 @@ fn default_frames() -> u32 {
     1
 }
 
+/// Validade padrao do modo privacidade (s).
+pub const PRIVACY_LEASE_DEFAULT: u32 = 60;
+/// Validade maxima do modo privacidade (s).
+pub const PRIVACY_LEASE_MAX: u32 = 600;
+
+fn default_privacy_lease() -> u32 {
+    PRIVACY_LEASE_DEFAULT
+}
+
 /// Mensagens trocadas dentro do tunel E2E da sessao.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -196,7 +212,7 @@ pub enum SessionMessage {
         total_len: u64,
         /// SHA-256 do quadro completo.
         sha256: [u8; 32],
-        /// Dados deste fragmento (`data.len() <= CHUNK_DATA_MAX`).
+        /// Dados deste fragmento (`data.len() <= VIDEO_CHUNK_MAX`).
         data: Vec<u8>,
     },
     /// Evento de entrada (mouse/teclado).
@@ -284,6 +300,52 @@ pub enum SessionMessage {
         #[serde(default)]
         reason: String,
     },
+    /// Liga/desliga o modo privacidade no host (Fase 6, exige `privacy`).
+    PrivacyMode {
+        /// Ligar (true) ou desligar.
+        enabled: bool,
+        /// Validade em segundos (renovavel); o host limita a `PRIVACY_LEASE_MAX`.
+        #[serde(default = "default_privacy_lease")]
+        lease_secs: u32,
+    },
+    /// Estado do modo privacidade aplicado pelo host.
+    PrivacyStatus {
+        /// Ativo?
+        enabled: bool,
+        /// Tela local coberta, sem aparecer na captura remota.
+        screen_hidden: bool,
+        /// Teclado/mouse locais bloqueados.
+        input_blocked: bool,
+        /// Segundos ate expirar (0 = inativo).
+        expires_in_secs: u32,
+        /// Detalhe legivel (backend, limites, recusa).
+        detail: String,
+    },
+    /// Controlador avisa inicio/fim de gravacao local (Fase 6, exige `record`).
+    RecordingNotice {
+        /// Gravando?
+        active: bool,
+    },
+    /// Host registrou o aviso de gravacao.
+    RecordingAck {
+        /// Estado registrado.
+        active: bool,
+    },
+    /// Pede ao host um magic packet Wake-on-LAN (Fase 6, exige `wake`).
+    WakeOnLan {
+        /// MAC alvo (`AA:BB:CC:DD:EE:FF`).
+        mac: String,
+        /// Destino UDP `ip:porta` (padrao `255.255.255.255:9`); so redes privadas.
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// Resultado do Wake-on-LAN.
+    WakeResult {
+        /// Enviado?
+        sent: bool,
+        /// Detalhe.
+        detail: String,
+    },
     /// O host bloqueou uma acao por permissao ou autenticacao (Fase 4).
     PermissionDenied {
         /// Acao bloqueada.
@@ -292,13 +354,19 @@ pub enum SessionMessage {
 }
 
 impl SessionMessage {
-    /// Serializa a mensagem de sessao em JSON para cifragem E2E.
+    /// Serializa para cifragem E2E: midia em binario (`wire`), o resto em JSON.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(bytes) = crate::wire::encode_media(self) {
+            return Ok(bytes);
+        }
         Ok(serde_json::to_vec(self)?)
     }
 
     /// Desserializa a mensagem de sessao a partir de bytes decifrados.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if crate::wire::is_binary_media(bytes) {
+            return crate::wire::decode_media(bytes);
+        }
         Ok(serde_json::from_slice(bytes)?)
     }
 }
@@ -315,11 +383,11 @@ pub fn fragment_video_frame(
 ) -> Vec<SessionMessage> {
     let sha256 = sha256_bytes(data);
     let total_len = data.len() as u64;
-    let total = data.len().div_ceil(CHUNK_DATA_MAX).max(1) as u32;
+    let total = data.len().div_ceil(VIDEO_CHUNK_MAX).max(1) as u32;
     let mut out = Vec::with_capacity(total as usize);
     for index in 0..total {
-        let start = (index as usize) * CHUNK_DATA_MAX;
-        let end = (start + CHUNK_DATA_MAX).min(data.len());
+        let start = (index as usize) * VIDEO_CHUNK_MAX;
+        let end = (start + VIDEO_CHUNK_MAX).min(data.len());
         out.push(SessionMessage::VideoChunk {
             frame_id,
             monitor_id,
@@ -372,8 +440,9 @@ impl VideoChunkAssembler {
             return None;
         };
         if total == 0
-            || total as usize > (usize::MAX / CHUNK_DATA_MAX.max(1))
-            || data.len() > CHUNK_DATA_MAX
+            || total_len > MAX_VIDEO_FRAME
+            || u64::from(total) != total_len.div_ceil(VIDEO_CHUNK_MAX as u64).max(1)
+            || data.len() > VIDEO_CHUNK_MAX
             || index >= total
         {
             return None;

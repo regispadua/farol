@@ -16,10 +16,14 @@ pub mod framing;
 pub mod ids;
 pub mod ops;
 pub mod protocol;
+pub mod recording;
 pub mod session_proto;
+pub mod wire;
+pub mod wol;
 
 /// Versao do protocolo de fio. Muda quando a compatibilidade quebra.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3: `relay` e midia (video/audio/arquivo) em formato binario (`wire`).
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Versao desta compilacao, vinda do `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

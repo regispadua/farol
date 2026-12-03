@@ -11,6 +11,9 @@
 | Credencial de acesso | forca bruta, vazamento de disco | Argon2id, TOTP, segredo protegido pelo SO |
 | Atualizacao | pacote trocado, downgrade | assinatura Ed25519, versao minima, rollback |
 | Host | sessao nao autorizada | pareamento explicito, lista de permitidos, 2FA |
+| Tela local do host | pessoa ao lado ve dados durante a sessao | modo privacidade (permissao `privacy`, prazo, auditado) |
+| Gravacao da sessao | gravacao oculta; arquivo adulterado | permissao `record`, aviso ao host + auditoria; cadeia SHA-256 + selo Ed25519 |
+| Rede do host | agente usado para enviar UDP arbitrario | permissao `wake`, so magic packet e so para destinos de rede local |
 
 Fora de escopo por enquanto: atacante com controle total do sistema operacional
 do host, e coerção fisica do usuario.
@@ -109,7 +112,10 @@ atualizacao nem decifra sessoes passadas.
 - Video so sai depois do acesso concedido: `quality_config` exige a permissao `view`
   e passa pelo mesmo portao de autenticacao (senha/TOTP) das demais mensagens.
 - Cada fragmento de video e cifrado com a chave da sessao (X25519 + ML-KEM-768) como
-  qualquer mensagem; servidor e relay veem so tamanho e ritmo. O tamanho dos quadros
+  qualquer mensagem; servidor e relay veem so tamanho e ritmo. No protocolo v3 o
+  fragmento e o envelope `relay` sao binarios; o servidor le so o cabecalho do relay
+  (sessao, origem, seq) e o leitor recusa formato, tipo ou codec desconhecido e campos
+  truncados ou inconsistentes (total de fragmentos, tamanho maximo de 64 MiB). O tamanho dos quadros
   H.264 vaza atividade na tela (quanto mudou), como em todo codec com taxa variavel.
 - O decoder H.264 (OpenH264, C) processa bitstream vindo do par. So roda no
   controlador, depois do handshake autenticado; o SHA-256 de cada quadro e conferido
@@ -117,6 +123,37 @@ atualizacao nem decifra sessoes passadas.
   atualizado (`cargo deny check` verifica avisos de seguranca).
 - `--headless` nunca injeta entrada no desktop real (antes injetava no Windows).
 - `--openh264-lib` so carrega binarios cujo SHA-256 esta na lista do crate `openh264`.
+
+## Privacidade, gravacao e Wake-on-LAN (Fase 6, backend)
+
+- Permissoes `privacy`, `record` e `wake` ficam **fora** de `full`: o administrador do
+  host precisa lista-las no `--grant` (ou usar `all`). Sem elas, `permission_denied`
+  auditado. Cada uso gera `privacy_changed`, `recording_changed` ou `wake_requested` na
+  trilha encadeada.
+- Modo privacidade (Windows): janela preta sempre no topo, transparente a cliques, em
+  todas as telas, marcada com `WDA_EXCLUDEFROMCAPTURE`. Se o sistema nao aceita a
+  exclusao (Windows anterior ao 10 2004) a janela nao e mostrada e o pedido volta
+  recusado, para nao cegar o controlador. Prazo obrigatorio (60 s padrao, 600 s max,
+  renovavel): se o controlador cair, a tela volta sozinha; tambem desliga ao encerrar a
+  sessao. Uma sessao por vez.
+  - Limites: nao e controle contra o usuario local (ele pode encerrar o agente, usar
+    Ctrl+Alt+Del ou outra sessao); outras ferramentas de captura do host tambem deixam de
+    ver a janela, mas veem a tela por baixo; `BlockInput` (`--privacy-block-input`) so
+    funciona com o agente elevado, e o Windows sempre o libera com Ctrl+Alt+Del. Linux:
+    nao suportado ainda (o host responde com o motivo).
+- Gravacao: feita no **controlador** (o conteudo ja chegou a ele); o host nao consegue
+  impedir tecnicamente que o controlador copie a tela, mas a permissao `record` + aviso
+  tornam a gravacao do cliente oficial declarada e auditada. O arquivo `.frec` encadeia
+  cada registro por SHA-256 e e selado com a identidade Ed25519 do controlador; alteracao,
+  remocao, reordenacao ou dado apos o selo sao detectados; gravacao interrompida aparece
+  sem selo. O arquivo **nao e cifrado**: guarde-o como dado sensivel (LGPD: base legal,
+  retencao e acesso restrito; prefira disco cifrado). O selo prova quem gravou, nao que o
+  conteudo veio do host (o host nao assina quadros).
+- Wake-on-LAN: o host so envia o magic packet de 102 bytes e so para IPv4 privado,
+  loopback, link-local ou broadcast (nao vira refletor UDP para a internet); MAC nulo,
+  broadcast e multicast recusados. SecureOn (senha na placa) e suportado na biblioteca,
+  mas nao exposto na CLI. A agenda `wol.json` do controlador guarda nomes, MACs e IDs de
+  agentes (nao secretos, mas dados de inventario).
 
 ## Acesso governado (Fase 4)
 

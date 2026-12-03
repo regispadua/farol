@@ -784,6 +784,8 @@ dependencies = [
  "getrandom 0.4.3",
  "quinn",
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

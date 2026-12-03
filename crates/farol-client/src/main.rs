@@ -1,5 +1,6 @@
 //! Cliente controlador do Farol.
 
+mod fase6;
 mod identity_store;
 
 use std::net::SocketAddr;
@@ -154,6 +155,72 @@ struct Args {
     /// Nivel de log (error, warn, info, debug, trace).
     #[arg(long, default_value = "info", env = "FAROL_LOG")]
     log: String,
+
+    /// Fase 6: liga o modo privacidade no host (exige `privacy` no `--grant`).
+    #[arg(long)]
+    privacy: bool,
+
+    /// Prazo do modo privacidade (s, renovavel; o host limita a 600).
+    #[arg(long, default_value_t = farol_core::session_proto::PRIVACY_LEASE_DEFAULT)]
+    privacy_lease: u32,
+
+    /// Mantem a sessao aberta ate N s com o modo privacidade ligado (avisa se
+    /// o prazo vencer); depois desliga.
+    #[arg(long, default_value_t = 0)]
+    privacy_hold_secs: u64,
+
+    /// Fase 6: grava localmente os quadros recebidos (`.frec`, encadeado por
+    /// SHA-256 e selado com a identidade); exige `--test-screen` e `record` no
+    /// `--grant` do host, que e avisado.
+    #[arg(long)]
+    record: Option<PathBuf>,
+
+    /// Verifica uma gravacao `.frec` (cadeia, selo, metadados) e sai.
+    #[arg(long)]
+    verify_recording: Option<PathBuf>,
+
+    /// Com `--verify-recording`: exporta os quadros H.264 (Annex B).
+    #[arg(long)]
+    export_h264: Option<PathBuf>,
+
+    /// Fase 6: acorda um host (nome da agenda ou MAC). Com `--connect` (ou
+    /// `via` na agenda), o agente remoto envia na rede dele (exige `wake`).
+    #[arg(long)]
+    wake: Option<String>,
+
+    /// Cadastra/atualiza um host na agenda Wake-on-LAN (`wol.json`) e sai.
+    #[arg(long, requires = "wol_mac")]
+    wol_add: Option<String>,
+
+    /// MAC do host (`--wol-add`).
+    #[arg(long)]
+    wol_mac: Option<String>,
+
+    /// Destino `ip[:porta]` do magic packet (padrao 255.255.255.255:9).
+    #[arg(long)]
+    wol_target: Option<String>,
+
+    /// Agente (ID) na mesma rede que envia o pacote (`--wol-add`).
+    #[arg(long)]
+    wol_via: Option<String>,
+
+    /// Lista a agenda Wake-on-LAN e sai.
+    #[arg(long)]
+    wol_list: bool,
+}
+
+fn client_data_dir(args: &Args) -> PathBuf {
+    args.data_dir
+        .clone()
+        .unwrap_or_else(identity_store::default_data_dir)
+}
+
+/// Pedido de Wake-on-LAN resolvido para enviar por um agente.
+#[derive(Debug, Clone)]
+struct WakeRequest {
+    name: String,
+    mac: String,
+    target: Option<String>,
 }
 
 #[tokio::main]
@@ -164,6 +231,60 @@ async fn main() -> Result<()> {
         .install_default()
         .ok();
 
+    if let Some(path) = &args.verify_recording {
+        return fase6::verify_recording(path, args.export_h264.as_deref());
+    }
+    if let Some(name) = &args.wol_add {
+        let dir = client_data_dir(&args);
+        let mut book = fase6::WolBook::load(&dir)?;
+        book.upsert(fase6::WolHost {
+            name: name.clone(),
+            mac: args.wol_mac.clone().unwrap_or_default(),
+            target: args.wol_target.clone(),
+            via: args.wol_via.clone(),
+        })?;
+        book.save(&dir)?;
+        println!("wol: {name} cadastrado");
+        return Ok(());
+    }
+    if args.wol_list {
+        let book = fase6::WolBook::load(&client_data_dir(&args))?;
+        if book.hosts.is_empty() {
+            println!("wol: agenda vazia");
+        }
+        for h in &book.hosts {
+            println!(
+                "{}\t{}\t{}\t{}",
+                h.name,
+                h.mac,
+                h.target.as_deref().unwrap_or("255.255.255.255:9"),
+                h.via
+                    .as_deref()
+                    .map(|v| format!("via {v}"))
+                    .unwrap_or_else(|| "local".into())
+            );
+        }
+        return Ok(());
+    }
+    let mut wake_req = None;
+    let mut wake_via = None;
+    if let Some(w) = &args.wake {
+        let book = fase6::WolBook::load(&client_data_dir(&args))?;
+        let mut host = book.resolve(w)?;
+        if args.wol_target.is_some() {
+            host.target = args.wol_target.clone();
+        }
+        if args.connect.is_none() && host.via.is_none() {
+            return fase6::wake_local(&host);
+        }
+        wake_via = host.via.clone();
+        wake_req = Some(WakeRequest {
+            name: host.name,
+            mac: host.mac,
+            target: host.target,
+        });
+    }
+
     if args.ping {
         return do_ping(&args).await;
     }
@@ -171,20 +292,25 @@ async fn main() -> Result<()> {
         return do_register(&args).await;
     }
 
-    let Some(raw_target) = args.connect.clone() else {
+    let Some(raw_target) = args.connect.clone().or(wake_via) else {
         println!("farol-client {}", farol_core::VERSION);
         println!();
         println!("Uso:");
         println!("  farol-client --ping --insecure [--server <endereco>]");
         println!("  farol-client --register --insecure [--server <endereco>]");
         println!("  farol-client --connect <ID> --insecure [--server <endereco>]");
+        println!(
+            "  farol-client --wol-add <NOME> --wol-mac <MAC> [--wol-target ip:porta] [--wol-via <ID>]"
+        );
+        println!("  farol-client --wake <NOME|MAC> [--connect <ID-do-agente-na-rede>]");
+        println!("  farol-client --verify-recording <arquivo.frec> [--export-h264 <saida.h264>]");
         return Ok(());
     };
 
     let target: DeviceId = raw_target
         .parse()
         .with_context(|| format!("ID invalido: {raw_target}"))?;
-    do_connect(&args, target).await
+    do_connect(&args, target, wake_req).await
 }
 
 fn init_tracing(level: &str) -> Result<()> {
@@ -536,6 +662,101 @@ async fn send_session_message(
     Ok(())
 }
 
+/// Aguarda (ate `timeout`) uma mensagem de sessao que satisfaca `want` ou um
+/// `PermissionDenied`; outras mensagens sao ignoradas. `None` = prazo esgotado.
+async fn wait_reply(
+    connection: &Link,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    session: farol_core::ids::SessionId,
+    timeout: std::time::Duration,
+    want: impl Fn(&farol_core::session_proto::SessionMessage) -> bool,
+) -> Result<Option<farol_core::session_proto::SessionMessage>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        match tokio::time::timeout(remaining, connection.accept_bi()).await {
+            Ok(Ok((mut s, mut r))) => {
+                let env = read_envelope(&mut r).await?;
+                s.finish().ok();
+                if let Message::Relay {
+                    session: relay_session,
+                    seq,
+                    payload,
+                    ..
+                } = env.message
+                    && relay_session == session
+                    && let Ok(m) = farol_core::session_proto::SessionMessage::decode(
+                        &cipher.decrypt(seq, &payload)?,
+                    )
+                    && (want(&m)
+                        || matches!(
+                            m,
+                            farol_core::session_proto::SessionMessage::PermissionDenied { .. }
+                        ))
+                {
+                    return Ok(Some(m));
+                }
+            }
+            Ok(Err(err)) => bail!("conexao encerrada: {err}"),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// Envia `msg` e aguarda a resposta (10 s).
+async fn request_reply(
+    connection: &Link,
+    device: DeviceId,
+    session: farol_core::ids::SessionId,
+    cipher: &farol_core::crypto::session::SessionCipher,
+    msg: &farol_core::session_proto::SessionMessage,
+    want: impl Fn(&farol_core::session_proto::SessionMessage) -> bool,
+) -> Result<farol_core::session_proto::SessionMessage> {
+    send_session_message(connection, device, session, cipher, 1, msg).await?;
+    wait_reply(
+        connection,
+        cipher,
+        session,
+        std::time::Duration::from_secs(10),
+        want,
+    )
+    .await?
+    .context("timeout aguardando resposta do host")
+}
+
+fn describe_refusal(m: &farol_core::session_proto::SessionMessage) -> String {
+    match m {
+        farol_core::session_proto::SessionMessage::PermissionDenied { action } => format!(
+            "permissao negada pelo host: {} (o host precisa incluir no --grant)",
+            format!("{action:?}").to_lowercase()
+        ),
+        other => format!("resposta inesperada: {other:?}"),
+    }
+}
+
+fn print_privacy(m: &farol_core::session_proto::SessionMessage) {
+    if let farol_core::session_proto::SessionMessage::PrivacyStatus {
+        enabled,
+        screen_hidden,
+        input_blocked,
+        expires_in_secs,
+        detail,
+    } = m
+    {
+        println!(
+            "privacidade: ativo={enabled} tela_oculta={screen_hidden} entrada_bloqueada={input_blocked} expira_em={expires_in_secs}s ({detail})"
+        );
+    }
+}
+
+/// Identidade do controlador (assina o selo da gravacao).
+fn recorder_identity(args: &Args) -> Result<farol_core::crypto::Identity> {
+    Ok(identity_store::load_or_create(&client_data_dir(args))?.0)
+}
+
 /// Caminhos de uma sessao: relay pelo servidor e, se estabelecido, QUIC
 /// direto P2P. Envia pelo direto quando ativo; recebe pelos dois (o host pode
 /// ter mandado algo pelo relay antes de o direto subir).
@@ -587,9 +808,12 @@ impl Drop for CloseDirect {
     }
 }
 
-async fn do_connect(args: &Args, target: DeviceId) -> Result<()> {
+async fn do_connect(args: &Args, target: DeviceId, wake: Option<WakeRequest>) -> Result<()> {
+    if args.record.is_some() && !args.test_screen {
+        bail!("--record exige --test-screen");
+    }
     let (connection, device, _server_key) = authenticate(args).await?;
-    let result = run_connect(args, target, &connection, device).await;
+    let result = run_connect(args, target, &connection, device, wake).await;
     // Encerra o QUIC explicitamente (sucesso ou erro): o servidor libera a
     // sessao na hora, sem esperar o timeout ocioso, e o host fica livre.
     connection.close(0u32.into(), b"fim");
@@ -602,6 +826,7 @@ async fn run_connect(
     target: DeviceId,
     connection: &quinn::Connection,
     device: DeviceId,
+    wake: Option<WakeRequest>,
 ) -> Result<()> {
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
@@ -620,7 +845,12 @@ async fn run_connect(
     let msg = Envelope::new(Message::Connect {
         target,
         session,
-        permissions: farol_core::protocol::Permissions::FULL,
+        permissions: farol_core::protocol::Permissions {
+            privacy: args.privacy,
+            record: args.record.is_some(),
+            wake: wake.is_some(),
+            ..farol_core::protocol::Permissions::FULL
+        },
         ephemeral_key: eph.public_bytes(),
         ml_kem_public_key: eph.ml_kem_public_bytes(),
         candidates,
@@ -708,6 +938,108 @@ async fn run_connect(
                 println!("acesso concedido: permissoes={permissions:?}");
             }
 
+            // Fase 6: Wake-on-LAN pelo agente (rede do host).
+            if let Some(w) = &wake {
+                let reply = request_reply(
+                    connection,
+                    device,
+                    s,
+                    &cipher,
+                    &farol_core::session_proto::SessionMessage::WakeOnLan {
+                        mac: w.mac.clone(),
+                        target: w.target.clone(),
+                    },
+                    |m| {
+                        matches!(
+                            m,
+                            farol_core::session_proto::SessionMessage::WakeResult { .. }
+                        )
+                    },
+                )
+                .await?;
+                match reply {
+                    farol_core::session_proto::SessionMessage::WakeResult {
+                        sent: true,
+                        detail,
+                    } => {
+                        println!("wol: {} ({}) acordado pelo agente: {detail}", w.name, w.mac)
+                    }
+                    farol_core::session_proto::SessionMessage::WakeResult { detail, .. } => {
+                        bail!("wol: agente nao enviou: {detail}")
+                    }
+                    other => bail!("wol: {}", describe_refusal(&other)),
+                }
+            }
+
+            // Fase 6: modo privacidade.
+            let mut privacy_on = false;
+            if args.privacy {
+                let reply = request_reply(
+                    connection,
+                    device,
+                    s,
+                    &cipher,
+                    &farol_core::session_proto::SessionMessage::PrivacyMode {
+                        enabled: true,
+                        lease_secs: args.privacy_lease,
+                    },
+                    |m| {
+                        matches!(
+                            m,
+                            farol_core::session_proto::SessionMessage::PrivacyStatus { .. }
+                        )
+                    },
+                )
+                .await?;
+                print_privacy(&reply);
+                match reply {
+                    farol_core::session_proto::SessionMessage::PrivacyStatus {
+                        enabled: true,
+                        ..
+                    } => privacy_on = true,
+                    farol_core::session_proto::SessionMessage::PrivacyStatus { detail, .. } => {
+                        bail!("privacidade: host nao ativou: {detail}")
+                    }
+                    other => bail!("privacidade: {}", describe_refusal(&other)),
+                }
+            }
+
+            // Fase 6: gravacao local (o host e avisado e registra na auditoria).
+            let mut recorder = None;
+            if let Some(path) = &args.record {
+                let reply = request_reply(
+                    connection,
+                    device,
+                    s,
+                    &cipher,
+                    &farol_core::session_proto::SessionMessage::RecordingNotice { active: true },
+                    |m| {
+                        matches!(
+                            m,
+                            farol_core::session_proto::SessionMessage::RecordingAck { .. }
+                        )
+                    },
+                )
+                .await?;
+                if !matches!(
+                    reply,
+                    farol_core::session_proto::SessionMessage::RecordingAck { active: true }
+                ) {
+                    bail!("gravacao: {}", describe_refusal(&reply));
+                }
+                let identity = recorder_identity(args)?;
+                let header = farol_core::recording::RecordingHeader {
+                    session: s.to_string(),
+                    recorder: device.to_string(),
+                    recorder_key: farol_core::access::hex_lower(&identity.public_key().to_bytes()),
+                    host: target.to_string(),
+                    started_at_unix_ms: unix_now() * 1000,
+                    farol_version: farol_core::VERSION.to_string(),
+                };
+                println!("gravacao: host avisado; gravando em {}", path.display());
+                recorder = Some((fase6::Recorder::create(path, &header)?, identity));
+            }
+
             if args.test_screen {
                 let mut video_assembler = farol_core::session_proto::VideoChunkAssembler::default();
                 let mut video = VideoStats::new(args.openh264_lib.clone());
@@ -763,6 +1095,9 @@ async fn run_connect(
                                             data,
                                             ..
                                         } => {
+                                            if let Some((r, _)) = recorder.as_mut() {
+                                                r.frame(codec, keyframe, width, height, &data)?;
+                                            }
                                             video.on_frame(false, width, height, codec, keyframe, &data);
                                             got_frame = video.received >= args.frames;
                                             s2.finish().ok();
@@ -771,9 +1106,19 @@ async fn run_connect(
                                             capture,
                                             capture_notes,
                                             encoder,
+                                            codec,
                                             fallback,
-                                            ..
                                         } => {
+                                            if let Some((r, _)) = recorder.as_mut() {
+                                                let info = farol_core::session_proto::SessionMessage::MediaInfo {
+                                                    capture: capture.clone(),
+                                                    capture_notes: capture_notes.clone(),
+                                                    encoder: encoder.clone(),
+                                                    codec,
+                                                    fallback: fallback.clone(),
+                                                };
+                                                r.media_info(&serde_json::to_string(&info)?)?;
+                                            }
                                             println!("midia: captura: {capture}");
                                             for note in capture_notes {
                                                 println!("midia: backend indisponivel no host: {note}");
@@ -795,6 +1140,9 @@ async fn run_connect(
                                                 ..
                                             }) = video_assembler.push(smsg)
                                             {
+                                                if let Some((r, _)) = recorder.as_mut() {
+                                                    r.frame(codec, keyframe, width, height, &data)?;
+                                                }
                                                 video.on_frame(true, width, height, codec, keyframe, &data);
                                                 got_frame = video.received >= args.frames;
                                                 s2.finish().ok();
@@ -859,6 +1207,9 @@ async fn run_connect(
                                         farol_core::session_proto::SessionMessage::PermissionDenied {
                                             action,
                                         } => println!("permissao negada pelo host: {action:?}"),
+                                        m @ farol_core::session_proto::SessionMessage::PrivacyStatus {
+                                            ..
+                                        } => print_privacy(&m),
                                         _ => {}
                                     }
                                 }
@@ -874,6 +1225,25 @@ async fn run_connect(
                     }
                 }
                 video.summary();
+                if let Some((r, identity)) = recorder.take() {
+                    r.finish(&identity)?;
+                    let _ = request_reply(
+                        connection,
+                        device,
+                        s,
+                        &cipher,
+                        &farol_core::session_proto::SessionMessage::RecordingNotice {
+                            active: false,
+                        },
+                        |m| {
+                            matches!(
+                                m,
+                                farol_core::session_proto::SessionMessage::RecordingAck { .. }
+                            )
+                        },
+                    )
+                    .await;
+                }
                 if let Some(path) = &args.save_frame {
                     match &video.last {
                         Some(f) => {
@@ -1025,6 +1395,55 @@ async fn run_connect(
                         Ok(Err(err)) => bail!("conexao encerrada: {err}"),
                         Err(_) => bail!("timeout aguardando eco do relay"),
                     }
+                }
+            }
+
+            if privacy_on {
+                if args.privacy_hold_secs > 0 {
+                    println!(
+                        "privacidade: mantendo a sessao por ate {} s",
+                        args.privacy_hold_secs
+                    );
+                    if let Some(m) = wait_reply(
+                        connection,
+                        &cipher,
+                        s,
+                        std::time::Duration::from_secs(args.privacy_hold_secs),
+                        |m| {
+                            matches!(
+                                m,
+                                farol_core::session_proto::SessionMessage::PrivacyStatus {
+                                    enabled: false,
+                                    ..
+                                }
+                            )
+                        },
+                    )
+                    .await?
+                    {
+                        print_privacy(&m);
+                        privacy_on = false;
+                    }
+                }
+                if privacy_on {
+                    let reply = request_reply(
+                        connection,
+                        device,
+                        s,
+                        &cipher,
+                        &farol_core::session_proto::SessionMessage::PrivacyMode {
+                            enabled: false,
+                            lease_secs: 0,
+                        },
+                        |m| {
+                            matches!(
+                                m,
+                                farol_core::session_proto::SessionMessage::PrivacyStatus { .. }
+                            )
+                        },
+                    )
+                    .await?;
+                    print_privacy(&reply);
                 }
             }
             Ok(())

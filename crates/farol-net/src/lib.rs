@@ -5,7 +5,9 @@
 //!   e fixacao (pin) do certificado efemero do caminho direto.
 //! - [`p2p`]: hole punching UDP coordenado pelo servidor de sinalizacao e
 //!   QUIC direto entre controlador e host, vinculado a chave E2E da sessao.
+//! - [`wol`]: envio do magic packet Wake-on-LAN.
 #![forbid(unsafe_code)]
 
 pub mod p2p;
 pub mod tls;
+pub mod wol;

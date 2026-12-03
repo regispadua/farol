@@ -88,4 +88,4 @@ rollback. Nenhuma atualizacao e aceita sem assinatura valida.
 | Rust | memoria segura, binario unico, bom suporte a async e a captura nativa |
 | QUIC | TLS 1.3 e streams independentes |
 | Escrito do zero | requisito MIT; RustDesk e AGPL |
-| JSON no controle | legivel e versionado; binario (postcard/protobuf) so se o perfil exigir |
+| JSON no controle, binario na midia | controle legivel e versionado; `relay` e fragmentos de midia em formato binario proprio (v3) porque o JSON expandia o bitstream ~10x |

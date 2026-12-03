@@ -36,7 +36,11 @@
   patentes no build do fonte: `--openh264-lib` aceita o binario da Cisco (ver `docs/midia.md`)
 - [ ] VP8/VP9 (libvpx: exige nasm/msys, nao integrado; pedir VP9 entrega H.264 com aviso)
 - [ ] H.264/HEVC/AV1 por hardware (Media Foundation, VA-API, NVENC)
-- [ ] Formato binario de midia (hoje JSON dentro do envelope; funcional, mas caro)
+- [x] Transporte binario de midia (protocolo v3): envelope `relay` e `video_chunk`/
+  `audio_chunk`/`file_chunk` em formato binario versionado (`farol-core::wire`), mesma cifra
+  E2E, fragmentos de ate 60 KiB. Quadro de 200 KB: 200 560 B no fio (0,28%) contra
+  2 146 100 B no JSON v2. Validado em unitarios e E2E pelo relay QUIC, QUIC direto P2P e
+  fallback WSS (`tests/fase9_backend.rs`)
 - [ ] Injecao de entrada: Windows (`SendInput`) existe sem teste automatizado; Linux pendente
   (uinput/libei). `--headless` agora nunca injeta no desktop real
 - [ ] Janela do controlador com ajuste de qualidade
@@ -88,7 +92,29 @@
 
 ## Fase 6 - Refinamento
 
+Backend entregue nesta rodada; telas e botoes ficam para a fase de GUI.
+
 - [ ] Wayland via portal (wlr-screencopy ja implementado, so compilado)
-- [ ] Modo privacidade
-- [ ] Gravacao de sessao
-- [ ] Impressao remota e Wake-on-LAN
+- [x] Modo privacidade (backend): permissao `privacy` (fora de `full`), prazo renovavel
+  (60 s padrao, 600 s maximo), uma sessao por vez, desligado no fim da sessao e auditado.
+  Windows: janela preta em todas as telas com `WDA_EXCLUDEFROMCAPTURE` (o controlador
+  continua vendo a tela); **validado** por teste com controle negativo (janela visivel na
+  captura DXGI sem a exclusao, 0 px com ela). `--privacy-block-input` (`BlockInput`) exige
+  agente elevado e **nao foi validado**. `--headless`: estado simulado, validado em E2E
+- [ ] Modo privacidade no Linux (Wayland/X11): pendente (o host responde "nao suportado")
+- [ ] Modo privacidade com janela real ponta a ponta: so o teste da janela + captura; E2E
+  usa o modo headless para nao cobrir a tela de quem roda os testes
+- [x] Gravacao local da sessao (backend): `--record` no controlador grava `.frec` com
+  cabecalho (sessao, host, gravador, chave, inicio, versao), descricao de midia e quadros,
+  cada registro encadeado por SHA-256 e selo Ed25519 da identidade do controlador no fim.
+  Exige a permissao `record`; o host e avisado (`recording_notice`) e audita.
+  `--verify-recording` detecta adulteracao/truncamento; `--export-h264` gera Annex B.
+  Validado em unitarios e E2E
+- [ ] Reproducao da gravacao no player da GUI; gravacao de audio
+- [x] Wake-on-LAN (backend): agenda `wol.json` (`--wol-add/--wol-list`), envio local ou
+  pelo agente da rede do alvo (`via`), permissao `wake` (fora de `full`), destino restrito
+  a redes privadas/loopback/link-local/broadcast no host, auditado. Validado em E2E com
+  receptor UDP local
+- [ ] Wake-on-LAN em rede fisica (broadcast real acordando uma maquina): **nao validado**
+- [ ] Impressao remota
+

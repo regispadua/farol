@@ -155,6 +155,12 @@ pub enum Action {
     Files,
     /// Chat da sessao.
     Chat,
+    /// Modo privacidade no host.
+    Privacy,
+    /// Gravacao local da sessao pelo controlador.
+    Record,
+    /// Wake-on-LAN pela rede do host.
+    Wake,
 }
 
 impl Permissions {
@@ -165,6 +171,9 @@ impl Permissions {
         clipboard: false,
         files: false,
         chat: false,
+        privacy: false,
+        record: false,
+        wake: false,
     };
 
     /// Intersecao: so o que foi pedido **e** o host concede.
@@ -175,6 +184,9 @@ impl Permissions {
             clipboard: self.clipboard && other.clipboard,
             files: self.files && other.files,
             chat: self.chat && other.chat,
+            privacy: self.privacy && other.privacy,
+            record: self.record && other.record,
+            wake: self.wake && other.wake,
         }
     }
 
@@ -186,16 +198,28 @@ impl Permissions {
             Action::Clipboard => self.clipboard,
             Action::Files => self.files,
             Action::Chat => self.chat,
+            Action::Privacy => self.privacy,
+            Action::Record => self.record,
+            Action::Wake => self.wake,
         }
     }
 
     /// Le uma lista separada por virgula (`view,input,clipboard,files,chat`,
-    /// `full` ou `none`).
+    /// `privacy,record,wake`, `full` = interativas, `all` = todas, `none`).
+    /// `full` acrescenta sem apagar o que ja foi listado (`privacy,full` vale).
     pub fn parse_list(list: &str) -> Result<Self> {
         let mut p = Self::NONE;
         for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match item {
-                "full" => p = Self::FULL,
+                "full" => {
+                    let keep = (p.privacy, p.record, p.wake);
+                    p = Self::FULL;
+                    (p.privacy, p.record, p.wake) = keep;
+                }
+                "all" => p = Self::ALL,
+                "privacy" => p.privacy = true,
+                "record" => p.record = true,
+                "wake" => p.wake = true,
                 "none" => p = Self::NONE,
                 "view" => p.view = true,
                 "input" => p.input = true,
@@ -526,6 +550,45 @@ pub enum AuditEvent {
         size: u64,
         /// SHA-256 em hex.
         sha256: String,
+    },
+    /// Modo privacidade ligado/desligado no host (Fase 6).
+    PrivacyChanged {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// Estado final.
+        enabled: bool,
+        /// Tela local coberta (sem aparecer na captura).
+        screen_hidden: bool,
+        /// Entrada local bloqueada.
+        input_blocked: bool,
+        /// Motivo/detalhe (pedido, expirou, recusado...).
+        detail: String,
+    },
+    /// Controlador avisou inicio/fim de gravacao local da sessao (Fase 6).
+    RecordingChanged {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// Gravando?
+        active: bool,
+    },
+    /// Magic packet Wake-on-LAN pedido pelo controlador (Fase 6).
+    WakeRequested {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// MAC alvo.
+        mac: String,
+        /// Destino UDP.
+        target: String,
+        /// Enviado?
+        sent: bool,
+        /// Detalhe (erro ou bytes enviados).
+        detail: String,
     },
 }
 

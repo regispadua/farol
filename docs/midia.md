@@ -12,7 +12,7 @@ flowchart LR
     subgraph Host [farol-agent]
       P[thread farol-video] --> C[farol-capture<br/>DXGI / GDI / wlr / X11 / sintetica]
       C --> E[farol-codec<br/>H.264 OpenH264 ou BGRA bruto]
-      E --> F[VideoChunk 4 KiB + SHA-256]
+      E --> F[VideoChunk binario v3<br/>ate 60 KiB + SHA-256]
       F --> X[SessionCipher<br/>X25519 + ML-KEM-768]
     end
     X -- relay do servidor ou QUIC direto P2P --> D
@@ -26,8 +26,9 @@ flowchart LR
 2. O host responde `MediaInfo { capture, capture_notes, encoder, codec, fallback }`:
    o que **de fato** abriu, os backends que falharam antes e, se o codec entregue
    difere do pedido, o motivo.
-3. Cada quadro codificado vira `VideoChunk`s (ate 4 KiB, SHA-256 do quadro
-   inteiro), cifrados um a um com a chave da sessao. Os fragmentos de um quadro
+3. Cada quadro codificado vira `VideoChunk`s (ate 60 KiB, SHA-256 do quadro
+   inteiro) em formato binario (protocolo v3, `farol-core::wire`), cifrados um a
+   um com a chave da sessao e levados num envelope `relay` tambem binario. Os fragmentos de um quadro
    seguem em paralelo; o quadro seguinte so sai depois que o anterior foi
    entregue (ordem para o decoder).
 4. `frames = N` envia N quadros; `frames = 0` e continuo por ate 60 s
@@ -38,6 +39,22 @@ flowchart LR
 
 A captura e a codificacao rodam numa thread do SO com canal limitado (2
 quadros): se a rede atrasa, a captura espera.
+
+### Transporte binario (protocolo v3)
+
+Ate o v2 cada fragmento ia como JSON (bytes do bitstream como numeros decimais)
+dentro de outro JSON (o `relay`). No v3 os dois niveis sao binarios (formato em
+`docs/protocolo.md`, secao 2b): cabecalho fixo de 74 bytes no fragmento + 46 no
+relay + 16 da tag da cifra + 4 do prefixo de tamanho.
+
+| Quadro de 200 000 B | Bytes no fio | Sobra |
+|---|---|---|
+| JSON v2 | 2 146 100 | ~10,7x |
+| binario v3 (4 fragmentos de ate 60 KiB) | 200 560 | 0,28% |
+
+Medido no teste `farol-core` `overhead_binario_menor_que_um_por_cento`. O mesmo
+formato passa sem mudanca pelo relay do servidor, pelo QUIC direto P2P e pelo
+fallback WSS (E2E `tests/fase9_backend.rs`).
 
 ## 2. Captura (`farol-capture`)
 
@@ -127,6 +144,9 @@ video: 10 quadro(s) recebido(s), 10 decodificado(s), 0 erro(s), 70219 bytes (118
 | Monitor girado (retrato) | **nao corrigido** | a imagem sai sem correcao de rotacao (descrita no `MediaInfo`) |
 | wlr-screencopy e X11 em Linux real | **nao** | so compilado; sem distro/WSL nesta maquina |
 | Binario OpenH264 da Cisco | **nao** | caminho de carga implementado; binario nao baixado nesta validacao |
+| Transporte binario v3 (relay QUIC, P2P direto, WSS) | sim | unitarios `farol-core::wire` + E2E `video_binario_pelo_relay_p2p_e_wss_e2e` |
+| Gravacao `.frec` dos quadros recebidos, verificacao e exportacao H.264 | sim | unitarios `farol-core::recording` + E2E `gravacao_selada_verificada_e_exportada_e2e` |
+| Janela de privacidade fora da captura DXGI (`WDA_EXCLUDEFROMCAPTURE`) | sim (Windows 11) | unitario com controle negativo em `farol-agent` (`privacy.rs`) |
 
 ## 6. Pendente
 
@@ -135,8 +155,8 @@ video: 10 quadro(s) recebido(s), 10 decodificado(s), 0 erro(s), 70219 bytes (118
 - X11 com MIT-SHM/XRandR (hoje `GetImage` da raiz inteira).
 - Cursor desenhado no quadro (DXGI e GDI entregam sem o ponteiro), rotacao de
   monitor, multi-monitor na sessao (hoje um monitor por `--monitor`).
-- Formato binario de midia: hoje cada fragmento vai como JSON dentro de um
-  envelope JSON, com expansao de varias vezes sobre o bitstream; um stream QUIC
-  dedicado com framing binario e o proximo passo de desempenho.
+- Desempenho: stream QUIC continuo por pipeline (hoje um stream por fragmento) e
+  datagramas para quadros descartaveis; o formato binario ja esta entregue.
+- Player de gravacoes `.frec` na GUI (hoje: verificacao e exportacao `.h264` pela CLI).
 - Janela do controlador (GUI) e ajuste de qualidade adaptativo.
 - Captura e injecao de audio reais (hoje um bloco de teste).

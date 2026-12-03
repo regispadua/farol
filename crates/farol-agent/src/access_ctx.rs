@@ -204,6 +204,9 @@ pub fn action_for(msg: &SessionMessage) -> Option<Action> {
         SessionMessage::ChatMessage { .. } => Some(Action::Chat),
         SessionMessage::ClipboardUpdate { .. } => Some(Action::Clipboard),
         SessionMessage::FileOffer { .. } | SessionMessage::FileChunk { .. } => Some(Action::Files),
+        SessionMessage::PrivacyMode { .. } => Some(Action::Privacy),
+        SessionMessage::RecordingNotice { .. } => Some(Action::Record),
+        SessionMessage::WakeOnLan { .. } => Some(Action::Wake),
         _ => None,
     }
 }
