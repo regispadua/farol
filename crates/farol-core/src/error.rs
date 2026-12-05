@@ -26,6 +26,10 @@ pub enum Error {
     #[error("chave invalida")]
     InvalidKey,
 
+    /// Frame recusado pela janela antirreplay (duplicado ou antigo demais).
+    #[error("frame rejeitado: replay ou fora da janela")]
+    Replay,
+
     /// Identificador com formato invalido.
     #[error("identificador invalido: {0}")]
     InvalidId(String),

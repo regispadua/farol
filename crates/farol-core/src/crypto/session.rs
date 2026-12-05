@@ -136,12 +136,90 @@ impl EphemeralKeyPair {
     }
 }
 
+/// Largura da janela antirreplay, em sequencias.
+pub const REPLAY_WINDOW: u64 = 1024;
+const REPLAY_WORDS: usize = (REPLAY_WINDOW as usize) / 64;
+
+/// Janela deslizante de sequencias ja aceitas em uma direcao.
+///
+/// `max` e a maior sequencia aceita; o bit `max - seq` registra as anteriores
+/// ainda dentro da janela. Duplicatas e sequencias abaixo de `max - WINDOW`
+/// sao recusadas. Estado avancado apenas depois de autenticar o frame.
+struct ReplayWindow {
+    max: u64,
+    bits: [u64; REPLAY_WORDS],
+}
+
+impl ReplayWindow {
+    fn new() -> Self {
+        Self {
+            max: 0,
+            bits: [0; REPLAY_WORDS],
+        }
+    }
+
+    fn would_reject(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if self.max == 0 || seq > self.max {
+            return false;
+        }
+        let diff = self.max - seq;
+        if diff >= REPLAY_WINDOW {
+            return true;
+        }
+        let (word, bit) = ((diff / 64) as usize, diff % 64);
+        self.bits[word] & (1u64 << bit) != 0
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= REPLAY_WINDOW {
+            self.bits = [0; REPLAY_WORDS];
+            return;
+        }
+        let words = (shift / 64) as usize;
+        let bits = (shift % 64) as u32;
+        let old = self.bits;
+        for (i, slot) in self.bits.iter_mut().enumerate() {
+            let low = if i >= words { old[i - words] } else { 0 };
+            let high = if bits > 0 && i > words {
+                old[i - words - 1]
+            } else {
+                0
+            };
+            *slot = if bits == 0 {
+                low
+            } else {
+                (low << bits) | (high >> (64 - bits))
+            };
+        }
+    }
+
+    fn mark(&mut self, seq: u64) {
+        if self.max == 0 {
+            self.max = seq;
+            self.bits[0] |= 1;
+        } else if seq > self.max {
+            let shift = seq - self.max;
+            self.shift_left(shift);
+            self.max = seq;
+            self.bits[0] |= 1;
+        } else {
+            let diff = (self.max - seq) as usize;
+            let (word, bit) = (diff / 64, diff % 64);
+            self.bits[word] |= 1u64 << bit;
+        }
+    }
+}
+
 /// Cifra autenticada ponta a ponta para frames de uma sessao.
 pub struct SessionCipher {
     cipher: ChaCha20Poly1305,
     tx_dir: u8,
     rx_dir: u8,
     tx_seq: std::sync::atomic::AtomicU64,
+    rx_window: std::sync::Mutex<ReplayWindow>,
     p2p: P2pKey,
 }
 
@@ -218,6 +296,7 @@ impl SessionCipher {
             tx_dir,
             rx_dir,
             tx_seq: std::sync::atomic::AtomicU64::new(1),
+            rx_window: std::sync::Mutex::new(ReplayWindow::new()),
             p2p: P2pKey {
                 aead: ChaCha20Poly1305::new(Key::from_slice(&*p2p_raw)),
                 tx_dir,
@@ -257,11 +336,28 @@ impl SessionCipher {
     }
 
     /// Decifra `ciphertext` recebido com o contador `seq`.
+    ///
+    /// A janela antirreplay e por direcao (este objeto e de uma sessao e um
+    /// lado). Duplicatas e frames antigos fora da janela sao recusados. O
+    /// estado so avanca depois de a autenticacao AEAD ter sucesso: um frame
+    /// adulterado nunca marca a sequencia como vista. O `Mutex` cobre
+    /// checagem + decifra + marcacao para que frames concorrentes fora de
+    /// ordem dentro da janela sejam aceitos uma unica vez.
     pub fn decrypt(&self, seq: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut window = self
+            .rx_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if window.would_reject(seq) {
+            return Err(Error::Replay);
+        }
         let nonce_bytes = Self::make_nonce(self.rx_dir, seq);
-        self.cipher
+        let plaintext = self
+            .cipher
             .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext)
-            .map_err(|_| Error::InvalidKey)
+            .map_err(|_| Error::InvalidKey)?;
+        window.mark(seq);
+        Ok(plaintext)
     }
 }
 
@@ -330,6 +426,97 @@ mod tests {
 
         ct[0] ^= 0xff;
         assert!(host_cipher.decrypt(7, &ct).is_err());
+    }
+
+    #[test]
+    fn antirreplay_recusa_duplicata_e_fora_da_janela() {
+        let session = SessionId::new_v4();
+        let ctrl = EphemeralKeyPair::generate().unwrap();
+        let host = EphemeralKeyPair::generate().unwrap();
+        let ctrl_cipher = ctrl.derive_cipher(&host.public_bytes(), &session, true);
+        let host_cipher = host.derive_cipher(&ctrl.public_bytes(), &session, false);
+
+        // Frame valido repetido: a segunda vez e recusada.
+        let ct = ctrl_cipher.encrypt(5, b"banco").unwrap();
+        assert_eq!(host_cipher.decrypt(5, &ct).unwrap(), b"banco");
+        assert!(matches!(host_cipher.decrypt(5, &ct), Err(Error::Replay)));
+
+        // Frame adulterado nao consome a sequencia: o legitimo ainda entra.
+        let mut bad = ctrl_cipher.encrypt(6, b"ok").unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(host_cipher.decrypt(6, &bad).is_err());
+        let good = ctrl_cipher.encrypt(6, b"ok").unwrap();
+        assert_eq!(host_cipher.decrypt(6, &good).unwrap(), b"ok");
+
+        // Fora de ordem dentro da janela: aceito (streams concorrentes).
+        for seq in [9u64, 7, 8, 12, 10, 11] {
+            let ct = ctrl_cipher
+                .encrypt(seq, format!("s{seq}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                host_cipher.decrypt(seq, &ct).unwrap(),
+                format!("s{seq}").as_bytes()
+            );
+        }
+
+        // Sequencia muito antiga, ja fora da janela: recusada.
+        let old = ctrl_cipher.encrypt(13, b"antigo").unwrap();
+        assert_eq!(host_cipher.decrypt(13, &old).unwrap(), b"antigo");
+        let ancient = ctrl_cipher.encrypt(14, b"muito antigo").unwrap();
+        assert_eq!(host_cipher.decrypt(14, &ancient).unwrap(), b"muito antigo");
+        // Avanca a janela com uma sequencia alta e tenta uma bem abaixo.
+        let far = ctrl_cipher
+            .encrypt(14 + REPLAY_WINDOW + 10, b"longe")
+            .unwrap();
+        assert_eq!(
+            host_cipher.decrypt(14 + REPLAY_WINDOW + 10, &far).unwrap(),
+            b"longe"
+        );
+        let too_old = ctrl_cipher.encrypt(15, b"velho").unwrap();
+        assert!(matches!(
+            host_cipher.decrypt(15, &too_old),
+            Err(Error::Replay)
+        ));
+        // seq 0 continua reservado.
+        let zero = ctrl_cipher.encrypt(0, b"zero").unwrap();
+        assert!(matches!(host_cipher.decrypt(0, &zero), Err(Error::Replay)));
+    }
+
+    #[test]
+    fn antirreplay_concorrente_aceita_fora_de_ordem_uma_vez() {
+        use std::sync::Arc;
+        let session = SessionId::new_v4();
+        let ctrl = EphemeralKeyPair::generate().unwrap();
+        let host = EphemeralKeyPair::generate().unwrap();
+        let ctrl_cipher = Arc::new(ctrl.derive_cipher(&host.public_bytes(), &session, true));
+        let host_cipher = Arc::new(host.derive_cipher(&ctrl.public_bytes(), &session, false));
+
+        // Frames pares chegam em paralelo, fora de ordem.
+        let frames: Vec<(u64, Vec<u8>)> = (1..=64)
+            .map(|seq| {
+                (
+                    seq,
+                    ctrl_cipher
+                        .encrypt(seq, format!("f{seq}").as_bytes())
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let mut handles = Vec::new();
+        for (seq, ct) in frames.iter().cloned().rev() {
+            let host_cipher = host_cipher.clone();
+            handles.push(std::thread::spawn(move || {
+                let pt = host_cipher.decrypt(seq, &ct).expect("frame unico aceito");
+                assert_eq!(pt, format!("f{seq}").as_bytes());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Uma segunda entrega de cada frame e recusada.
+        for (seq, ct) in &frames {
+            assert!(matches!(host_cipher.decrypt(*seq, ct), Err(Error::Replay)));
+        }
     }
 
     #[test]
