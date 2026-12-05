@@ -1,5 +1,9 @@
 //! `farol-gui`: cliente grafico e dialogo de aceite do host.
 
+// Build de release nao abre janela de console (o Windows abre um terminal
+// preto para GUI sem isso).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -122,6 +126,7 @@ fn consent(session: String, peer: String, fingerprint: String, perms: &str, time
             WindowOptions {
                 title: "Farol - pedido de acesso".into(),
                 size: (520.0, 430.0),
+                min_size: None,
                 always_on_top: true,
                 resizable: false,
             },
@@ -152,40 +157,20 @@ fn client(args: &Args) -> Result<()> {
     app.form.insecure = args.insecure;
     app.form.no_p2p = args.no_p2p;
     if args.server.is_none() && args.connect.is_none() {
-        start_local_agent_quickstart();
+        // Sem servidor/ID na linha de comando: modo portatil, a GUI sobe o
+        // agente local da mesma pasta em `--quickstart` (filho oculto).
+        app.start_local_agent();
     }
-    shell::run(
+    let mut app = shell::run(
         WindowOptions {
             title: format!("Farol {}", farol_core::VERSION),
-            size: (1280.0, 800.0),
+            size: (780.0, 460.0),
+            min_size: Some((380.0, 480.0)),
             always_on_top: false,
             resizable: true,
         },
         app,
     )?;
+    app.stop_local_agent();
     Ok(())
-}
-
-/// Garante que o agente local esteja rodando em modo simples (`--quickstart`).
-///
-/// Ao abrir o `farol-gui` sem `--server`/`--connect`, sobe o `farol-agent` da
-/// mesma pasta como filho oculto (sem janela de console) no modo rapido local.
-fn start_local_agent_quickstart() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let agent = exe.with_file_name("farol-agent.exe");
-    let mut cmd = std::process::Command::new(&agent);
-    cmd.args(["--quickstart"]);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    // O `Child` nao encerra o processo ao ser descartado; o agente roda ate a
-    // sessao acabar (Ctrl+C do proprio agente).
-    let _ = cmd.spawn();
 }

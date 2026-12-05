@@ -193,36 +193,28 @@ impl ConsentApp {
         let remaining = self.state.remaining(now).as_secs() + 1;
         let req = &self.request;
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.heading("Pedido de acesso remoto");
-            ui.label("Um dispositivo quer acessar este computador pelo Farol.");
-            ui.add_space(8.0);
-            egui::Grid::new("pedido").num_columns(2).show(ui, |ui| {
-                ui.label("Dispositivo:");
-                ui.monospace(&req.peer);
-                ui.end_row();
-                ui.label("Impressao digital:");
-                ui.monospace(&req.fingerprint);
-                ui.end_row();
-                ui.label("Permissoes pedidas:");
-                ui.monospace(permissions_summary(&req.permissions));
-                ui.end_row();
-            });
             ui.add_space(6.0);
-            for (text, sensitive) in permission_lines(&req.permissions) {
-                if sensitive {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 150, 40),
-                        format!("- {text} (sensivel)"),
-                    );
-                } else {
-                    ui.label(format!("- {text}"));
-                }
-            }
+            ui.heading("Pedido de acesso remoto");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Dispositivo: ");
+                ui.monospace(&req.peer);
+                ui.add_space(8.0);
+                ui.label("Impressao digital: ");
+                ui.monospace(&req.fingerprint);
+            });
+            ui.add_space(4.0);
+            ui.label(format!(
+                "Permissoes: {}",
+                permissions_summary(&req.permissions)
+            ));
+            ui.add_space(6.0);
+            let total = req.timeout.as_secs_f32().max(0.001);
+            ui.add(egui::ProgressBar::new(1.0 - (remaining as f32) / total));
             ui.add_space(6.0);
             ui.small("O host concede no maximo o que o administrador liberou (--grant).");
-            ui.small("So aceite se voce reconhece quem esta pedindo.");
-            ui.add_space(10.0);
+            ui.small("So aceite se voce reconhece quem esta pedendo.");
+            ui.add_space(8.0);
             ui.label(format!("Recusa automatica em {remaining} s."));
             ui.add_space(6.0);
             ui.horizontal(|ui| {

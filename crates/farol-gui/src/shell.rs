@@ -32,6 +32,8 @@ pub struct WindowOptions {
     pub title: String,
     /// Tamanho inicial (pontos).
     pub size: (f64, f64),
+    /// Tamanho minimo (pontos); `None` usa o do sistema.
+    pub min_size: Option<(f64, f64)>,
     /// Sempre no topo (dialogo de aceite).
     pub always_on_top: bool,
     /// Redimensionavel.
@@ -56,6 +58,9 @@ impl GlWindow {
             .with_inner_size(winit::dpi::LogicalSize::new(opts.size.0, opts.size.1))
             .with_title(&opts.title)
             .with_visible(false);
+        if let Some((mw, mh)) = opts.min_size {
+            attrs = attrs.with_min_inner_size(winit::dpi::LogicalSize::new(mw, mh));
+        }
         if opts.always_on_top {
             attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
         }
