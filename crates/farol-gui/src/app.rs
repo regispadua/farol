@@ -70,6 +70,18 @@ fn agent_exe_path() -> PathBuf {
 fn read_agent_id(agent_data_dir: &Path) -> Option<String> {
     use farol_core::crypto::{Identity, KEY_LEN};
     let bytes = std::fs::read(agent_data_dir.join("identity.key")).ok()?;
+    // Fase 5: no Windows a semente do agente e selada com DPAPI.
+    #[cfg(windows)]
+    if let Some(blob) = bytes.strip_prefix(farol_vault::SEALED_USER_SECRET_MAGIC) {
+        let seed = farol_vault::open_user_secret("farol-identity-v1", blob).ok()?;
+        let seed: [u8; KEY_LEN] = seed.as_slice().try_into().ok()?;
+        return Some(
+            Identity::from_secret_bytes(&seed)
+                .public_key()
+                .device_id()
+                .to_string(),
+        );
+    }
     let seed: [u8; KEY_LEN] = bytes.as_slice().try_into().ok()?;
     let identity = Identity::from_secret_bytes(&seed);
     Some(identity.public_key().device_id().to_string())

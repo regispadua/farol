@@ -1,17 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use farol_core::crypto::PublicKey;
 use farol_core::ids::DeviceId;
 use tokio::sync::RwLock;
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct Registration {
     pub public_key: PublicKey,
     pub connection: quinn::Connection,
-    #[allow(dead_code)]
     pub last_seen: Instant,
 }
 
@@ -45,6 +43,34 @@ impl Registry {
         if let Some(reg) = inner.get_mut(device) {
             reg.last_seen = Instant::now();
         }
+    }
+
+    /// Remove registros sem atividade por `ttl` (ou com conexao ja fechada).
+    ///
+    /// Devolve os IDs removidos. Conexoes ainda abertas mas ociosas demais sao
+    /// fechadas: o par precisa enviar `Ping` (ver `farol_net::keepalive`) para
+    /// continuar registrado, o que libera espaco de sessoes antigas no servidor.
+    pub async fn prune(&self, ttl: Duration) -> Vec<DeviceId> {
+        let now = Instant::now();
+        let mut inner = self.inner.write().await;
+        let mut by_conn = self.by_conn.write().await;
+        let stale: Vec<DeviceId> = inner
+            .iter()
+            .filter(|(_, r)| {
+                r.connection.close_reason().is_some()
+                    || now.saturating_duration_since(r.last_seen) > ttl
+            })
+            .map(|(d, _)| *d)
+            .collect();
+        for device in &stale {
+            if let Some(reg) = inner.remove(device) {
+                by_conn.remove(&reg.connection.stable_id());
+                if reg.connection.close_reason().is_none() {
+                    reg.connection.close(0u32.into(), b"ttl");
+                }
+            }
+        }
+        stale
     }
 
     #[allow(dead_code)]

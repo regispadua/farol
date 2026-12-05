@@ -8,6 +8,7 @@
 //! - [`wol`]: envio do magic packet Wake-on-LAN.
 #![forbid(unsafe_code)]
 
+pub mod keepalive;
 pub mod p2p;
 pub mod tls;
 pub mod wol;

@@ -1326,6 +1326,8 @@ async fn listen_loop(
     > = Default::default();
     let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::unbounded_channel();
     let _ = P2P_EVENTS.set(p2p_tx);
+    // Fase 5: renova o TTL do registro no servidor enquanto o host fica ocioso.
+    farol_net::keepalive::spawn(connection.clone());
     spawn_privacy_expiry(
         connection.clone(),
         identity.public_key().device_id(),

@@ -848,6 +848,7 @@ async fn run_connect(
     identity: &farol_core::crypto::Identity,
     wake: Option<WakeRequest>,
 ) -> Result<()> {
+    farol_net::keepalive::spawn(connection.clone());
     let (mut send, mut recv) = connection.open_bi().await?;
     let session = farol_core::ids::new_session_id();
     let eph = farol_core::crypto::session::EphemeralKeyPair::generate()?;

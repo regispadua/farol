@@ -117,6 +117,16 @@ fn unprotect(sealed: &[u8], name: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(result)
 }
 
+/// Sela bytes para o usuario atual do Windows (DPAPI).
+pub fn seal(label: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    protect(plain, label)
+}
+
+/// Abre bytes selados pelo usuario atual do Windows (DPAPI).
+pub fn unseal(label: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    unprotect(sealed, label)
+}
+
 impl SecretStore for DpapiStore {
     fn backend(&self) -> &'static str {
         "dpapi"

@@ -1,7 +1,9 @@
 //! Guarda a identidade do dispositivo em disco.
 //!
-//! O arquivo tem 32 bytes: a semente Ed25519. Fase 0 grava com permissao
-//! restrita no Unix; no Windows a protecao por DPAPI entra na fase 4.
+//! O arquivo contem a semente Ed25519. No Unix ele e gravado com `0600`; no
+//! Windows a semente e selada com DPAPI no escopo do usuario atual. Arquivos
+//! antigos (32 bytes crus) continuam aceitos e sao migrados na primeira
+//! leitura.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,9 @@ use anyhow::{Context, Result};
 use farol_core::crypto::{Identity, KEY_LEN};
 
 const SECRET_FILE: &str = "identity.key";
+
+#[cfg(windows)]
+const USER_SECRET_LABEL: &str = "farol-identity-v1";
 
 /// Diretorio de dados padrao do agente.
 pub fn default_data_dir() -> PathBuf {
@@ -37,19 +42,59 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Identity, bool)> {
     if secret_path.exists() {
         let bytes = fs::read(&secret_path)
             .with_context(|| format!("nao foi possivel ler {}", secret_path.display()))?;
-        let array: [u8; KEY_LEN] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("arquivo de identidade com tamanho invalido"))?;
-        return Ok((Identity::from_secret_bytes(&array), false));
+        let seed = decode_seed(&bytes)?;
+        let identity = Identity::from_secret_bytes(&seed);
+        #[cfg(windows)]
+        if !bytes.starts_with(farol_vault::SEALED_USER_SECRET_MAGIC)
+            && let Err(err) = write_secret(&secret_path, &seed)
+        {
+            tracing::warn!(%err, "nao foi possivel migrar identity.key para DPAPI");
+        }
+        return Ok((identity, false));
     }
 
     let identity = Identity::generate();
-    let secret = identity.to_secret_bytes();
-    fs::write(&secret_path, secret.as_ref())
-        .with_context(|| format!("nao foi possivel gravar {}", secret_path.display()))?;
-    restrict_permissions(&secret_path)?;
+    let seed = identity.to_secret_bytes();
+    write_secret(&secret_path, &seed)?;
     Ok((identity, true))
+}
+
+/// Decodifica a semente, aceitando o formato selado e o legado em claro.
+fn decode_seed(bytes: &[u8]) -> Result<[u8; KEY_LEN]> {
+    #[cfg(windows)]
+    if let Some(blob) = bytes.strip_prefix(farol_vault::SEALED_USER_SECRET_MAGIC) {
+        let seed = farol_vault::open_user_secret(USER_SECRET_LABEL, blob)
+            .context("identity.key selado nao pode ser aberto (outro usuario/maquina?)")?;
+        return seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("arquivo de identidade com tamanho invalido"));
+    }
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("arquivo de identidade com tamanho invalido"))
+}
+
+/// Grava a semente de forma atomica, selando-a com DPAPI no Windows.
+fn write_secret(path: &Path, seed: &[u8; KEY_LEN]) -> Result<()> {
+    #[cfg(windows)]
+    let stored = {
+        let mut blob = farol_vault::SEALED_USER_SECRET_MAGIC.to_vec();
+        blob.extend_from_slice(
+            &farol_vault::seal_user_secret(USER_SECRET_LABEL, seed).context("DPAPI")?,
+        );
+        blob
+    };
+    #[cfg(not(windows))]
+    let stored = seed.to_vec();
+
+    let tmp = path.with_extension("part");
+    fs::write(&tmp, &stored)
+        .with_context(|| format!("nao foi possivel gravar {}", tmp.display()))?;
+    restrict_permissions(&tmp)?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("nao foi possivel instalar {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -63,6 +108,45 @@ fn restrict_permissions(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) -> Result<()> {
-    // TODO(fase 4): proteger com DPAPI no Windows.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identidade_persiste_e_rele_o_mesmo_id() {
+        let dir = std::env::temp_dir().join(format!("farol-agent-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (first, created) = load_or_create(&dir).unwrap();
+        assert!(created);
+        let (second, created) = load_or_create(&dir).unwrap();
+        assert!(!created);
+        assert_eq!(first.public_key(), second.public_key());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aceita_e_migra_arquivo_legado_em_claro() {
+        let dir = std::env::temp_dir().join(format!("farol-agent-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = Identity::generate();
+        fs::write(dir.join(SECRET_FILE), legacy.to_secret_bytes().as_ref()).unwrap();
+        let (loaded, created) = load_or_create(&dir).unwrap();
+        assert!(!created);
+        assert_eq!(loaded.public_key(), legacy.public_key());
+        #[cfg(windows)]
+        {
+            let stored = fs::read(dir.join(SECRET_FILE)).unwrap();
+            assert!(stored.starts_with(farol_vault::SEALED_USER_SECRET_MAGIC));
+            assert!(
+                !stored
+                    .windows(legacy.to_secret_bytes().len())
+                    .any(|w| w == legacy.to_secret_bytes().as_ref())
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -31,6 +31,41 @@ pub const PASSWORD_HASH: &str = "password-hash";
 /// Nome da entrada com o segredo TOTP base32.
 pub const TOTP_SECRET: &str = "totp-secret";
 
+/// Prefixo de arquivo de segredo de usuario selado com DPAPI.
+///
+/// Fora do Windows o mesmo arquivo e gravado como semente crua com `0600`; o
+/// prefixo permite distinguir os dois formatos ao ler.
+pub const SEALED_USER_SECRET_MAGIC: &[u8; 8] = b"FAROLDP1";
+
+/// Sela `plain` para o usuario atual (DPAPI no Windows).
+///
+/// Fora do Windows nao ha DPAPI: o chamador deve manter o formato protegido
+/// por permissao de arquivo e nao chamar esta funcao.
+pub fn seal_user_secret(label: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        dpapi::seal(label, plain)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (label, plain);
+        bail!("DPAPI so existe no Windows")
+    }
+}
+
+/// Abre `sealed` selado por [`seal_user_secret`] para o usuario atual.
+pub fn open_user_secret(label: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        dpapi::unseal(label, sealed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (label, sealed);
+        bail!("DPAPI so existe no Windows")
+    }
+}
+
 /// Armazenamento de segredos.
 pub trait SecretStore: Send + Sync {
     /// Nome do backend (para logs e `--vault-status`).

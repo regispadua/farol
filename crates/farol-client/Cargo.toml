@@ -21,6 +21,7 @@ farol-codec.workspace = true
 farol-wss.workspace = true
 farol-net.workspace = true
 farol-update.workspace = true
+farol-vault.workspace = true
 getrandom.workspace = true
 quinn.workspace = true
 rustls.workspace = true

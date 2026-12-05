@@ -72,13 +72,21 @@ pub fn list(dir: &Path) -> Result<(Vec<SharedFile>, String)> {
 }
 
 /// Le um arquivo pedido pelo controlador, com todas as verificacoes.
+///
+/// Abre o arquivo uma unica vez e confere tamanho/tipo pelo descritor aberto,
+/// limitando a leitura a `SHARED_FILE_MAX + 1` bytes. Isso elimina a corrida
+/// entre `metadata` e `read` (o arquivo pode crescer ou ser trocado no meio).
 pub fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+
     if !valid_name(name) {
         bail!("nome invalido: {name:?}");
     }
     let path = dir.join(name);
-    let meta =
-        std::fs::symlink_metadata(&path).with_context(|| format!("{name}: nao encontrado"))?;
+    let file = std::fs::File::open(&path).with_context(|| format!("{name}: nao encontrado"))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("{name}: falha ao consultar metadados"))?;
     if !meta.is_file() {
         bail!("{name}: nao e um arquivo comum");
     }
@@ -89,7 +97,10 @@ pub fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
             SHARED_FILE_MAX
         );
     }
-    let data = std::fs::read(&path).with_context(|| format!("{name}: falha ao ler"))?;
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(SHARED_FILE_MAX + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("{name}: falha ao ler"))?;
     if data.len() as u64 > SHARED_FILE_MAX {
         bail!("{name}: cresceu acima do limite durante a leitura");
     }

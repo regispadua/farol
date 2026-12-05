@@ -7,7 +7,9 @@
 | Conteudo da sessao | bisbilhoteiro na rede, relay malicioso | E2E com chaves efemeras; relay so encaminha |
 | Servidor de sinalizacao | servidor falso / MITM no QUIC | TLS do QUIC verificado (CA + nome); HelloAck assinado + TOFU |
 | Caminho direto P2P | par falso, MITM, reflexo/replay de sondas | sondas seladas com chave da sessao, cert efemero fixado, vinculo por exportador TLS |
-| Identidade do dispositivo | servidor de sinalizacao comprometido | ID derivado da chave; assinatura no handshake |
+| Identidade do dispositivo | servidor de sinalizacao comprometido | ID derivado da chave; oferta e aceite assinados (Ed25519) sobre o transcript completo |
+| Frames de sessao | replay/duplicata no relay | janela antirreplay por direcao e sessao, avancada so apos o AEAD autenticar |
+| Transferencia de arquivo | oferta/ blocos abusivos | teto de tamanho, transferencias simultaneas e blocos; recusa explicita |
 | Credencial de acesso | forca bruta, vazamento de disco | Argon2id, TOTP, segredo protegido pelo SO |
 | Atualizacao | pacote trocado, downgrade | assinatura Ed25519, versao minima, rollback |
 | Host | sessao nao autorizada | pareamento explicito, lista de permitidos, 2FA |
@@ -29,8 +31,10 @@ atualizacao nem decifra sessoes passadas.
 
 ## Armazenamento local
 
-- Semente Ed25519: `identity.key`, 32 bytes, permissao `0600` no Unix (selar no cofre do SO
-  ainda e pendente).
+- Semente Ed25519: `identity.key`. No Unix, 32 bytes com permissao `0600`. No Windows, a
+  semente e selada com DPAPI no escopo do usuario atual (prefixo `FAROLDP1`); arquivos
+  antigos em claro continuam aceitos e sao migrados na primeira leitura. **Implementado e
+  testado; no Windows o arquivo nao contem a semente em claro.**
 - Senha de acesso nao assistido: Argon2id (m=19 MiB, t=2, p=1) com sal aleatorio de 16 bytes,
   formato PHC; so `argon2id` e aceito. **Implementado e testado.**
 - Segredo TOTP (RFC 6238): comparacao em tempo constante, tolerancia de +-1 janela.
@@ -56,6 +60,23 @@ atualizacao nem decifra sessoes passadas.
   sinalizacao nunca ve senha nem codigo. Antes de autenticar, toda mensagem da sessao e
   descartada e auditada.
 
+## Sessao (fases 2 e 3)
+
+- O controlador assina a oferta (`Connect` -> `ConnectOffer`) cobrindo protocolo, sessao,
+  ID/chave, efemera X25519 e chave publica ML-KEM do iniciador e o ID do host alvo. O host
+  rejeita ID que nao deriva da chave, assinatura invalida e destino diferente do proprio.
+- O host assina o aceite (`ConnectAccept`/`SessionReady`) cobrindo as duas identidades,
+  papeis, sessao, ambas as chaves X25519 e o ciphertext ML-KEM. O controlador verifica antes
+  de derivar a chave de sessao. Um servidor de sinalizacao malicioso nao consegue trocar
+  chaves efemeras nem reapresentar a oferta a outro dispositivo.
+- Frames de sessao: janela antirreplay de 1024 sequencias por direcao e por sessao. Duplicata
+  e sequencia fora da janela sao recusadas; o estado so avanca depois de o AEAD autenticar,
+  entao um frame adulterado nao consome a sequencia legitima.
+- Arquivos recebidos: oferta limitada a 64 MiB, no maximo 8 transferencias simultaneas por
+  receptor, no maximo 8192 blocos e nunca mais bytes que o tamanho declarado (blocos
+  sobrepostos nao inflam a memoria). Oferta/bloco recusado gera `FileReject` e auditoria
+  (`file_rejected`), em vez de prender o controlador ate o timeout.
+
 ## Operacao (Fase 5)
 
 - Chave do mantenedor separada de servidor/agente/cliente; `farol-publish new-key`
@@ -73,9 +94,15 @@ atualizacao nem decifra sessoes passadas.
 - Download de atualizacao: HTTPS por padrao (raizes do SO ou CA fixa), `http://` so com
   opt-in, limite de tamanho; o SHA-256 assinado decide a integridade.
 - Aplicacao (`farol-update apply`): reverifica assinatura/hash, faz backup, testa o binario
-  novo e reverte sozinha se o teste falhar. O teste de saude executa o binario **ja
+  novo e reverte sozinha se o teste falhar. O novo arquivo vai para um temporario com
+  `sync_all` e so entao e publicado por rename; uma troca interrompida (alvo ausente,
+  `.old` presente) e desfeita na proxima chamada. O teste de saude executa o binario **ja
   verificado**, so quando o administrador pede `apply`. A maior versao aplicada vira piso
   persistente do anti-rollback; `rollback` local nao baixa esse piso.
+- Servidor de sinalizacao: registro sem atividade por 45 s e removido (a conexao ociosa e
+  fechada) e sessoes sem relay por 10 min sao descartadas. Agentes e clientes enviam `Ping`
+  a cada 15 s (`farol_net::keepalive`), entao um host ocioso continua disponivel sem manter
+  trafego de sessao.
 
 ## TLS do QUIC (Fase 7)
 

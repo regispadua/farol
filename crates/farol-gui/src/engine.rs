@@ -693,6 +693,9 @@ async fn run(
     .await?;
     let via_wss = matches!(transport, farol_wss::Transport::Wss(_));
 
+    // Fase 5: mantem o registro vivo no servidor durante sessoes longas.
+    farol_net::keepalive::spawn(connection.clone());
+
     // 2. registro assinado
     ev.status("autenticando no servidor");
     let (mut send, mut recv) = connection.open_bi().await?;

@@ -24,6 +24,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::registry::{Registration, Registry};
 
+/// Tempo maximo sem atividade de relay para considerar uma sessao abandonada.
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Servidor de sinalizacao e relay do Farol.
 #[derive(Debug, Parser)]
 #[command(version, about = "Servidor de sinalizacao e relay do Farol")]
@@ -82,6 +85,8 @@ struct Session {
     controller: DeviceId,
     host: DeviceId,
     permissions: Permissions,
+    /// Ultima atividade de relay (para o TTL de sessoes).
+    last_seen: Instant,
 }
 
 struct ServerState {
@@ -223,14 +228,27 @@ async fn main() -> Result<()> {
                 break;
             }
             _ = interval.tick() => {
-                // Remove sessões expiradas (TTL de 45s sem atividade)
+                // Fase 5: TTL real. Dispositivos sem Ping/atividade dentro de
+                // `DEFAULT_REGISTRATION_TTL_SECS` sao desregistrados (e a
+                // conexao ociosa e fechada); sessoes sem relay por `SESSION_TTL`
+                // somem, liberando o host para outra conexao.
+                let removed = state
+                    .registry
+                    .prune(std::time::Duration::from_secs(DEFAULT_REGISTRATION_TTL_SECS))
+                    .await;
+                if !removed.is_empty() {
+                    tracing::info!(count = removed.len(), "registros expirados removidos");
+                }
+                let now = Instant::now();
                 let mut sessions = state.sessions.write().await;
-                sessions.retain(|_, _sess| {
-                    // Em uma implementacao futura, guardaríamos last_seen por participante
-                    // e removessemos se now - last_seen > DEFAULT_REGISTRATION_TTL_SECS
-                    true
-                });
-                tracing::debug!("limpeza de TTL de sessoes");
+                let before = sessions.len();
+                sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) <= SESSION_TTL);
+                if sessions.len() != before {
+                    tracing::info!(
+                        removed = before - sessions.len(),
+                        "sessoes expiradas removidas"
+                    );
+                }
             }
             incoming = server.endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -311,6 +329,16 @@ async fn handle_bi(
 ) -> Result<()> {
     let envelope = read_envelope(recv).await?;
     envelope.validate()?;
+
+    // Fase 5: qualquer mensagem autenticada renova o TTL do dispositivo.
+    // Ping e o keepalive periodico; Connect/Relay tambem contam.
+    if let Some(device) = state
+        .registry
+        .device_by_connection(connection.stable_id())
+        .await
+    {
+        state.registry.touch(&device).await;
+    }
 
     match envelope.message {
         Message::Hello {
@@ -612,6 +640,7 @@ async fn handle_connect(
                     controller,
                     host: target,
                     permissions,
+                    last_seen: Instant::now(),
                 },
             );
             let ready_to_controller = Envelope::new(Message::SessionReady {
@@ -700,6 +729,11 @@ async fn handle_relay(
     } else {
         anyhow::bail!("remetente nao participa da sessao");
     };
+
+    // atividade de relay renova o TTL da sessao
+    if let Some(s) = state.sessions.write().await.get_mut(&session) {
+        s.last_seen = Instant::now();
+    }
 
     let Some(dest_reg) = state.registry.get(&dest).await else {
         anyhow::bail!("destino da sessao offline");

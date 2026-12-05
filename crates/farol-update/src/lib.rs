@@ -261,8 +261,12 @@ fn hex_sha(data: &[u8]) -> String {
 /// Grava `data` em `target` trocando o arquivo de forma segura.
 ///
 /// Windows nao deixa sobrescrever um executavel em uso, mas deixa renomea-lo:
-/// o antigo vira `<alvo>.old` e o novo entra no lugar.
+/// o antigo vira `<alvo>.old` e o novo entra no lugar. O conteudo novo vai
+/// para um temporario com `sync_all` antes de qualquer rename, e uma troca
+/// interrompida (alvo ausente, `.old` presente) e desfeita na proxima chamada.
 fn replace_file(target: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+
     let dir = target.parent().unwrap_or(Path::new("."));
     let file = target
         .file_name()
@@ -270,7 +274,29 @@ fn replace_file(target: &Path, data: &[u8]) -> Result<()> {
         .to_string_lossy()
         .into_owned();
     let tmp = dir.join(format!(".{file}.farol-new"));
-    std::fs::write(&tmp, data).with_context(|| format!("falha ao gravar {}", tmp.display()))?;
+    let old = dir.join(format!("{file}.old"));
+
+    // Recupera uma troca interrompida: se o alvo desapareceu mas o antigo
+    // existe, devolve o antigo antes de tentar instalar o novo.
+    if !target.exists() && old.exists() {
+        std::fs::rename(&old, target)
+            .with_context(|| format!("falha ao restaurar {}", target.display()))?;
+    }
+    let _ = std::fs::remove_file(&tmp);
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("falha ao gravar {}", tmp.display()))?;
+        f.write_all(data)
+            .with_context(|| format!("falha ao gravar {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("falha ao sincronizar {}", tmp.display()))?;
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -279,10 +305,13 @@ fn replace_file(target: &Path, data: &[u8]) -> Result<()> {
             .unwrap_or(0o755);
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | 0o100))?;
         std::fs::rename(&tmp, target)?;
+        // durabilidade do rename no diretorio
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
     #[cfg(not(unix))]
     {
-        let old = dir.join(format!("{file}.old"));
         let _ = std::fs::remove_file(&old);
         if target.exists() {
             std::fs::rename(target, &old)
@@ -630,6 +659,24 @@ mod tests {
         assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
         // nao mais nova
         assert!(stage(&m, &maint.public_key(), "9.9.9", &d, &opts).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn troca_interrompida_e_recuperada() {
+        let d = tmp("swap");
+        let target = d.join("app.bin");
+        let old = d.join("app.bin.old");
+        // Simula queda depois de mover o alvo para `.old` e antes de instalar.
+        std::fs::write(&old, b"antigo").unwrap();
+        replace_file(&target, b"novo").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"novo");
+        assert!(!old.exists(), "`.old` deveria sumir apos a troca");
+
+        // Resto de temporario de uma tentativa anterior nao atrapalha.
+        std::fs::write(d.join(".app.bin.farol-new"), b"lixo").unwrap();
+        replace_file(&target, b"mais novo").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"mais novo");
         let _ = std::fs::remove_dir_all(&d);
     }
 
