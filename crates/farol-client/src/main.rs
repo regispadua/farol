@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use farol_core::framing::{LEN_PREFIX, decode_frame, encode_frame, read_len_prefix};
 use farol_core::ids::DeviceId;
-use farol_core::protocol::{Envelope, Message, auth_signing_payload, hello_ack_signing_payload};
+use farol_core::protocol::{
+    Envelope, Message, SessionRole, auth_signing_payload, hello_ack_signing_payload,
+    session_offer_signing_payload, verify_session_accept,
+};
 use tracing_subscriber::EnvFilter;
 
 /// Cliente controlador do Farol.
@@ -822,7 +825,8 @@ async fn do_connect(args: &Args, target: DeviceId, wake: Option<WakeRequest>) ->
         bail!("--record exige --test-screen");
     }
     let (connection, device, _server_key) = authenticate(args).await?;
-    let result = run_connect(args, target, &connection, device, wake).await;
+    let identity = recorder_identity(args)?;
+    let result = run_connect(args, target, &connection, device, &identity, wake).await;
     // Encerra o QUIC explicitamente (sucesso ou erro): o servidor libera a
     // sessao na hora, sem esperar o timeout ocioso, e o host fica livre.
     connection.close(0u32.into(), b"fim");
@@ -835,6 +839,7 @@ async fn run_connect(
     target: DeviceId,
     connection: &quinn::Connection,
     device: DeviceId,
+    identity: &farol_core::crypto::Identity,
     wake: Option<WakeRequest>,
 ) -> Result<()> {
     let (mut send, mut recv) = connection.open_bi().await?;
@@ -851,6 +856,20 @@ async fn run_connect(
         .as_ref()
         .map(|sock| farol_net::p2p::local_candidates(sock, args.server))
         .unwrap_or_default();
+    let my_public = identity.public_key();
+    let my_ephemeral = eph.public_bytes();
+    let my_ml_kem_public = eph.ml_kem_public_bytes();
+    // Fase 2: o controlador assina a oferta (identidade, destino, sessao e
+    // chaves efemeras) para o host rejeitar qualquer troca pelo servidor.
+    let signature = identity.sign_bytes(&session_offer_signing_payload(
+        farol_core::PROTOCOL_VERSION,
+        session,
+        device,
+        &my_public,
+        target,
+        &my_ephemeral,
+        &my_ml_kem_public,
+    ));
     let msg = Envelope::new(Message::Connect {
         target,
         session,
@@ -860,9 +879,10 @@ async fn run_connect(
             wake: wake.is_some(),
             ..farol_core::protocol::Permissions::FULL
         },
-        ephemeral_key: eph.public_bytes(),
-        ml_kem_public_key: eph.ml_kem_public_bytes(),
+        ephemeral_key: my_ephemeral,
+        ml_kem_public_key: my_ml_kem_public.clone(),
         candidates,
+        signature,
     });
     write_envelope(&mut send, &msg).await?;
     send.finish()?;
@@ -879,8 +899,31 @@ async fn run_connect(
             peer_ml_kem_ciphertext,
             peer_candidates,
             punch,
+            signature,
             ..
         } if s == session => {
+            // Fase 2: assinatura do host antes de derivar qualquer chave; o ID
+            // precisa corresponder a chave publica apresentada.
+            if role != SessionRole::Controller {
+                bail!("papel inesperado no aceite: {role:?}");
+            }
+            if peer_key.device_id() != peer {
+                bail!("ID do host nao corresponde a chave publica apresentada");
+            }
+            verify_session_accept(
+                farol_core::PROTOCOL_VERSION,
+                s,
+                device,
+                &my_public,
+                &my_ephemeral,
+                &my_ml_kem_public,
+                peer,
+                &peer_key,
+                &peer_ephemeral_key,
+                &peer_ml_kem_ciphertext,
+                &signature,
+            )
+            .context("assinatura do host invalida")?;
             let ml_kem_shared = eph.decapsulate_ml_kem(&peer_ml_kem_ciphertext)?;
             let notice_publisher = match &args.notice_key {
                 Some(hex) => farol_core::crypto::PublicKey::from_hex(hex)?,

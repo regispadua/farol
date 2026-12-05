@@ -26,6 +26,12 @@ pub use ed25519_dalek::Signature;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SignatureBytes(pub [u8; SIGNATURE_LEN]);
 
+impl Default for SignatureBytes {
+    fn default() -> Self {
+        Self([0u8; SIGNATURE_LEN])
+    }
+}
+
 impl SignatureBytes {
     /// Cria a partir de bytes crus.
     pub const fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {

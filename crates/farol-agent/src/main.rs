@@ -1432,6 +1432,7 @@ async fn handle_server_stream(
             permissions,
             ephemeral_key: peer_eph,
             peer_ml_kem_public_key,
+            signature: offer_signature,
         } => {
             tracing::warn!(%session, %from, ?permissions, "ConnectOffer recebido");
             println!("ConnectOffer recebido sessao={session} de={from}");
@@ -1440,9 +1441,33 @@ async fn handle_server_stream(
                 "oferta: sessao={session} de={from} chave={}",
                 from_key.fingerprint()
             );
+            // Fase 2: a oferta precisa vir assinada pelo controlador, com o ID
+            // correspondente a chave publica e o destino igual a este host.
+            // Sem isso, um servidor de sinalizacao malicioso poderia trocar as
+            // chaves efemeras e fazer MITM.
+            let host_device = identity.public_key().device_id();
+            let offer_ok = farol_core::protocol::verify_session_offer(
+                farol_core::PROTOCOL_VERSION,
+                session,
+                from,
+                &from_key,
+                host_device,
+                &peer_eph,
+                &peer_ml_kem_public_key,
+                &offer_signature,
+            )
+            .is_ok();
+            if !offer_ok {
+                tracing::warn!(%session, %from, "ConnectOffer com assinatura/identidade invalida");
+            }
             // Fase 4: allowlist primeiro; depois acesso nao assistido (senha/TOTP)
             // ou aceite explicito (`--accept-all`).
-            let reject_reason = if !ctx.policy.device_allowed(&from) {
+            let reject_reason = if !offer_ok {
+                Some((
+                    farol_core::protocol::RejectReason::Unauthorized,
+                    "assinatura da oferta invalida ou identidade divergente".to_string(),
+                ))
+            } else if !ctx.policy.device_allowed(&from) {
                 Some((
                     farol_core::protocol::RejectReason::Unauthorized,
                     "dispositivo fora da lista de permitidos".to_string(),
@@ -1511,11 +1536,29 @@ async fn handle_server_stream(
                 let (ml_kem_ciphertext, shared) =
                     eph.encapsulate_ml_kem(&peer_ml_kem_public_key)?;
                 ml_kem_shared = shared;
+                let host_ephemeral = eph.public_bytes();
+                // Fase 2: assina o transcript completo (identidades, papeis,
+                // sessao e chaves X25519/ML-KEM) para o controlador verificar
+                // antes de derivar a chave de sessao.
+                let accept_payload = farol_core::protocol::session_accept_signing_payload(
+                    farol_core::PROTOCOL_VERSION,
+                    session,
+                    from,
+                    &from_key,
+                    &peer_eph,
+                    &peer_ml_kem_public_key,
+                    device,
+                    &identity.public_key(),
+                    &host_ephemeral,
+                    &ml_kem_ciphertext,
+                );
+                let signature = identity.sign_bytes(&accept_payload);
                 Envelope::new(Message::ConnectAccept {
                     session,
-                    ephemeral_key: eph.public_bytes(),
+                    ephemeral_key: host_ephemeral,
                     ml_kem_ciphertext,
                     candidates,
+                    signature,
                 })
             } else {
                 let (reason, why) = reject_reason.unwrap_or((
@@ -1541,6 +1584,7 @@ async fn handle_server_stream(
                 if let Message::SessionReady {
                     session,
                     peer,
+                    peer_key,
                     role,
                     peer_ephemeral_key,
                     peer_candidates,
@@ -1548,11 +1592,18 @@ async fn handle_server_stream(
                     ..
                 } = ready.message
                 {
-                    let key_to_use = if peer_ephemeral_key != [0u8; 32] {
-                        peer_ephemeral_key
-                    } else {
-                        peer_eph
-                    };
+                    // Fase 2: so aceita o par se a identidade/chave baterem com
+                    // a oferta assinada. A chave efemera do controlador vem da
+                    // oferta assinada, nunca de um SessionReady que o servidor
+                    // poderia ter trocado.
+                    if peer != from
+                        || peer_key.device_id() != from
+                        || role != farol_core::protocol::SessionRole::Host
+                    {
+                        anyhow::bail!("SessionReady com identidade/papel divergente do ofertado");
+                    }
+                    let key_to_use = peer_eph;
+                    let _ = peer_ephemeral_key;
                     let cipher =
                         eph.derive_cipher_hybrid(&key_to_use, &ml_kem_shared, &session, false);
                     // Fase 7: hole punching coordenado; enquanto nao sobe (ou se

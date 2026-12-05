@@ -139,6 +139,10 @@ pub enum Message {
         /// Candidatos de endereco UDP do controlador para tentativa direta.
         #[serde(default)]
         candidates: Vec<String>,
+        /// Assinatura Ed25519 do controlador sobre
+        /// [`session_offer_signing_payload`]. Obrigatoria na Fase 2.
+        #[serde(default)]
+        signature: SignatureBytes,
     },
     /// Servidor avisa ao host que ha um pedido de conexao.
     ConnectOffer {
@@ -156,6 +160,10 @@ pub enum Message {
         /// Chave publica ML-KEM-768 de quem pediu.
         #[serde(default)]
         peer_ml_kem_public_key: Vec<u8>,
+        /// Assinatura Ed25519 do controlador (repassada pelo servidor) sobre
+        /// [`session_offer_signing_payload`].
+        #[serde(default)]
+        signature: SignatureBytes,
     },
     /// Host aceita a sessao.
     ConnectAccept {
@@ -170,6 +178,10 @@ pub enum Message {
         /// Candidatos de endereco UDP do host para tentativa direta.
         #[serde(default)]
         candidates: Vec<String>,
+        /// Assinatura Ed25519 do host sobre
+        /// [`session_accept_signing_payload`]. Obrigatoria na Fase 2.
+        #[serde(default)]
+        signature: SignatureBytes,
     },
     /// Host recusa a sessao.
     ConnectReject {
@@ -203,6 +215,10 @@ pub enum Message {
         /// lado). Ausente em servidores antigos ou com encontro desligado.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         punch: Option<PunchOffer>,
+        /// Assinatura Ed25519 do par remoto (host) sobre
+        /// [`session_accept_signing_payload`], repassada pelo servidor.
+        #[serde(default)]
+        signature: SignatureBytes,
     },
     /// Frame repassado pelo relay. O servidor nao decifra `payload`.
     Relay {
@@ -425,6 +441,146 @@ pub fn auth_signing_payload(
     payload
 }
 
+/// Acrescenta um campo com prefixo de tamanho (u32 BE) ao transcript.
+///
+/// O prefixo de tamanho evita ambiguidade de serializacao: nenhuma
+/// concatenacao de valores diferentes produz os mesmos bytes.
+fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+/// Bytes assinados pelo controlador na oferta de sessao (`Connect`).
+///
+/// Formato: `"farol-session-offer-v1\0"` || protocol(u16 BE) ||
+/// sessao(16) || id_iniciador(16) || chave_iniciador(32) ||
+/// id_destino(16) || eph_iniciador(32) || ml_kem_publico_iniciador.
+///
+/// O papel do assinante (iniciador/controlador) e fixo pelo domain separator e
+/// pela ordem dos campos; o ID do host de destino entra, para um servidor nao
+/// reaproveitar a oferta contra outro dispositivo.
+pub fn session_offer_signing_payload(
+    protocol: u16,
+    session: SessionId,
+    initiator: DeviceId,
+    initiator_key: &PublicKey,
+    target: DeviceId,
+    initiator_ephemeral: &[u8; 32],
+    initiator_ml_kem_public: &[u8],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(24 + 2 + 16 + 16 + 32 + 16 + 32 + 4 + 1184);
+    payload.extend_from_slice(b"farol-session-offer-v1\0");
+    payload.extend_from_slice(&protocol.to_be_bytes());
+    push_field(&mut payload, session.as_bytes());
+    push_field(&mut payload, initiator.as_bytes());
+    push_field(&mut payload, &initiator_key.to_bytes());
+    push_field(&mut payload, target.as_bytes());
+    push_field(&mut payload, initiator_ephemeral);
+    push_field(&mut payload, initiator_ml_kem_public);
+    payload
+}
+
+/// Bytes assinados pelo host no aceite da sessao (`ConnectAccept`).
+///
+/// Formato: `"farol-session-accept-v1\0"` || protocol(u16 BE) || sessao ||
+/// id/chave/eph/ml_kem_publico do iniciador || id/chave/eph/ciphertext
+/// ML-KEM do respondedor. Cobre o transcript completo das duas partes, com o
+/// papel fixado pela posicao (iniciador antes, respondedor depois).
+#[allow(clippy::too_many_arguments)]
+pub fn session_accept_signing_payload(
+    protocol: u16,
+    session: SessionId,
+    initiator: DeviceId,
+    initiator_key: &PublicKey,
+    initiator_ephemeral: &[u8; 32],
+    initiator_ml_kem_public: &[u8],
+    responder: DeviceId,
+    responder_key: &PublicKey,
+    responder_ephemeral: &[u8; 32],
+    responder_ml_kem_ciphertext: &[u8],
+) -> Vec<u8> {
+    let mut payload =
+        Vec::with_capacity(24 + 2 + 16 + 16 + 32 + 32 + 4 + 1184 + 16 + 32 + 32 + 4 + 1088);
+    payload.extend_from_slice(b"farol-session-accept-v1\0");
+    payload.extend_from_slice(&protocol.to_be_bytes());
+    push_field(&mut payload, session.as_bytes());
+    push_field(&mut payload, initiator.as_bytes());
+    push_field(&mut payload, &initiator_key.to_bytes());
+    push_field(&mut payload, initiator_ephemeral);
+    push_field(&mut payload, initiator_ml_kem_public);
+    push_field(&mut payload, responder.as_bytes());
+    push_field(&mut payload, &responder_key.to_bytes());
+    push_field(&mut payload, responder_ephemeral);
+    push_field(&mut payload, responder_ml_kem_ciphertext);
+    payload
+}
+
+/// Confere a oferta assinada pelo controlador.
+///
+/// Rejeita ID que nao deriva da chave publica apresentada, assinatura
+/// ausente/invalida e qualquer adulteracao dos campos assinados.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_session_offer(
+    protocol: u16,
+    session: SessionId,
+    initiator: DeviceId,
+    initiator_key: &PublicKey,
+    target: DeviceId,
+    initiator_ephemeral: &[u8; 32],
+    initiator_ml_kem_public: &[u8],
+    signature: &SignatureBytes,
+) -> crate::error::Result<()> {
+    if initiator_key.device_id() != initiator {
+        return Err(crate::error::Error::BadSignature);
+    }
+    let payload = session_offer_signing_payload(
+        protocol,
+        session,
+        initiator,
+        initiator_key,
+        target,
+        initiator_ephemeral,
+        initiator_ml_kem_public,
+    );
+    initiator_key.verify(&payload, &signature.to_signature())
+}
+
+/// Confere o aceite assinado pelo host.
+///
+/// Verifica as duas identidades contra suas chaves publicas e a assinatura do
+/// transcript completo antes de a chave de sessao ser usada.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_session_accept(
+    protocol: u16,
+    session: SessionId,
+    initiator: DeviceId,
+    initiator_key: &PublicKey,
+    initiator_ephemeral: &[u8; 32],
+    initiator_ml_kem_public: &[u8],
+    responder: DeviceId,
+    responder_key: &PublicKey,
+    responder_ephemeral: &[u8; 32],
+    responder_ml_kem_ciphertext: &[u8],
+    signature: &SignatureBytes,
+) -> crate::error::Result<()> {
+    if initiator_key.device_id() != initiator || responder_key.device_id() != responder {
+        return Err(crate::error::Error::BadSignature);
+    }
+    let payload = session_accept_signing_payload(
+        protocol,
+        session,
+        initiator,
+        initiator_key,
+        initiator_ephemeral,
+        initiator_ml_kem_public,
+        responder,
+        responder_key,
+        responder_ephemeral,
+        responder_ml_kem_ciphertext,
+    );
+    responder_key.verify(&payload, &signature.to_signature())
+}
+
 /// Verifica se a assinatura tem o tamanho esperado.
 pub fn signature_len_ok(signature: &SignatureBytes) -> bool {
     signature.as_bytes().len() == SIGNATURE_LEN
@@ -465,6 +621,7 @@ mod tests {
             ephemeral_key: [1u8; 32],
             ml_kem_public_key: vec![],
             candidates: vec!["127.0.0.1:50000".into()],
+            signature: SignatureBytes::default(),
         };
         let envelope = Envelope::new(message.clone());
         let bytes = envelope.encode().expect("codifica");
@@ -553,6 +710,7 @@ mod tests {
             permissions: Permissions::FULL,
             ephemeral_key: [2u8; 32],
             peer_ml_kem_public_key: vec![],
+            signature: SignatureBytes::default(),
         });
         let decoded = Envelope::decode(&offer.encode().expect("codifica")).expect("decodifica");
         assert_eq!(offer.message, decoded.message);
@@ -570,9 +728,278 @@ mod tests {
                 port: 47801,
                 token: [9u8; 16],
             }),
+            signature: SignatureBytes::default(),
         });
         let decoded = Envelope::decode(&ready.encode().expect("codifica")).expect("decodifica");
         assert_eq!(ready.message, decoded.message);
+    }
+
+    #[test]
+    fn transcript_da_oferta_assina_e_rejeita_adulteracao() {
+        let ctrl = Identity::generate();
+        let host = Identity::generate();
+        let session = uuid::Uuid::new_v4();
+        let payload = session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            host.public_key().device_id(),
+            &[7u8; 32],
+            &[9u8; 1184],
+        );
+        let signature = ctrl.sign_bytes(&payload);
+        ctrl.public_key()
+            .verify(&payload, &signature.to_signature())
+            .expect("assinatura valida");
+        // Trocar a chave efemera em transito muda o transcript.
+        let tampered = session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            host.public_key().device_id(),
+            &[8u8; 32],
+            &[9u8; 1184],
+        );
+        assert_ne!(payload, tampered);
+        assert!(
+            ctrl.public_key()
+                .verify(&tampered, &signature.to_signature())
+                .is_err()
+        );
+        // Trocar o host de destino tambem invalida.
+        let other = Identity::generate();
+        let retargeted = session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            other.public_key().device_id(),
+            &[7u8; 32],
+            &[9u8; 1184],
+        );
+        assert!(
+            ctrl.public_key()
+                .verify(&retargeted, &signature.to_signature())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transcript_do_aceite_cobre_as_duas_partes_e_as_chaves() {
+        let ctrl = Identity::generate();
+        let host = Identity::generate();
+        let session = uuid::Uuid::new_v4();
+        let base = session_accept_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            &[1u8; 32],
+            &[2u8; 1184],
+            host.public_key().device_id(),
+            &host.public_key(),
+            &[3u8; 32],
+            &[4u8; 1088],
+        );
+        let signature = host.sign_bytes(&base);
+        host.public_key()
+            .verify(&base, &signature.to_signature())
+            .expect("assinatura valida");
+        // Ciphertext ML-KEM adulterado em transito invalida a assinatura.
+        let tampered = session_accept_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            &[1u8; 32],
+            &[2u8; 1184],
+            host.public_key().device_id(),
+            &host.public_key(),
+            &[3u8; 32],
+            &[5u8; 1088],
+        );
+        assert!(
+            host.public_key()
+                .verify(&tampered, &signature.to_signature())
+                .is_err()
+        );
+        // Ofertas e aceites usam domain separators diferentes.
+        let offer = session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl.public_key().device_id(),
+            &ctrl.public_key(),
+            host.public_key().device_id(),
+            &[1u8; 32],
+            &[2u8; 1184],
+        );
+        assert_ne!(base, offer);
+    }
+
+    #[test]
+    fn verificacao_do_handshake_rejeita_servidor_adulterando() {
+        let ctrl = Identity::generate();
+        let host = Identity::generate();
+        let attacker = Identity::generate();
+        let session = uuid::Uuid::new_v4();
+        let ctrl_id = ctrl.public_key().device_id();
+        let host_id = host.public_key().device_id();
+        let ctrl_eph = [1u8; 32];
+        let ctrl_mlkem = vec![2u8; 1184];
+        let host_eph = [3u8; 32];
+        let host_ct = vec![4u8; 1088];
+
+        // Oferta valida.
+        let offer_sig = ctrl.sign_bytes(&session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl_id,
+            &ctrl.public_key(),
+            host_id,
+            &ctrl_eph,
+            &ctrl_mlkem,
+        ));
+        verify_session_offer(
+            PROTOCOL_VERSION,
+            session,
+            ctrl_id,
+            &ctrl.public_key(),
+            host_id,
+            &ctrl_eph,
+            &ctrl_mlkem,
+            &offer_sig,
+        )
+        .expect("oferta valida");
+
+        // Servidor troca a chave efemera do controlador em transito.
+        assert!(
+            verify_session_offer(
+                PROTOCOL_VERSION,
+                session,
+                ctrl_id,
+                &ctrl.public_key(),
+                host_id,
+                &[9u8; 32],
+                &ctrl_mlkem,
+                &offer_sig,
+            )
+            .is_err()
+        );
+        // Servidor troca a chave ML-KEM publica.
+        assert!(
+            verify_session_offer(
+                PROTOCOL_VERSION,
+                session,
+                ctrl_id,
+                &ctrl.public_key(),
+                host_id,
+                &ctrl_eph,
+                &vec![9u8; 1184],
+                &offer_sig,
+            )
+            .is_err()
+        );
+        // ID que nao deriva da chave publica apresentada.
+        assert!(
+            verify_session_offer(
+                PROTOCOL_VERSION,
+                session,
+                DeviceId::random(),
+                &ctrl.public_key(),
+                host_id,
+                &ctrl_eph,
+                &ctrl_mlkem,
+                &offer_sig,
+            )
+            .is_err()
+        );
+        // Assinatura de outra identidade.
+        let forged = attacker.sign_bytes(&session_offer_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl_id,
+            &ctrl.public_key(),
+            host_id,
+            &ctrl_eph,
+            &ctrl_mlkem,
+        ));
+        assert!(
+            verify_session_offer(
+                PROTOCOL_VERSION,
+                session,
+                ctrl_id,
+                &ctrl.public_key(),
+                host_id,
+                &ctrl_eph,
+                &ctrl_mlkem,
+                &forged,
+            )
+            .is_err()
+        );
+
+        // Aceite valido assinado pelo host.
+        let accept_sig = host.sign_bytes(&session_accept_signing_payload(
+            PROTOCOL_VERSION,
+            session,
+            ctrl_id,
+            &ctrl.public_key(),
+            &ctrl_eph,
+            &ctrl_mlkem,
+            host_id,
+            &host.public_key(),
+            &host_eph,
+            &host_ct,
+        ));
+        verify_session_accept(
+            PROTOCOL_VERSION,
+            session,
+            ctrl_id,
+            &ctrl.public_key(),
+            &ctrl_eph,
+            &ctrl_mlkem,
+            host_id,
+            &host.public_key(),
+            &host_eph,
+            &host_ct,
+            &accept_sig,
+        )
+        .expect("aceite valido");
+        // Servidor troca o ciphertext ML-KEM no SessionReady.
+        assert!(
+            verify_session_accept(
+                PROTOCOL_VERSION,
+                session,
+                ctrl_id,
+                &ctrl.public_key(),
+                &ctrl_eph,
+                &ctrl_mlkem,
+                host_id,
+                &host.public_key(),
+                &host_eph,
+                &vec![8u8; 1088],
+                &accept_sig,
+            )
+            .is_err()
+        );
+        // Servidor apresenta outra chave/ID de host.
+        assert!(
+            verify_session_accept(
+                PROTOCOL_VERSION,
+                session,
+                ctrl_id,
+                &ctrl.public_key(),
+                &ctrl_eph,
+                &ctrl_mlkem,
+                attacker.public_key().device_id(),
+                &attacker.public_key(),
+                &host_eph,
+                &host_ct,
+                &accept_sig,
+            )
+            .is_err()
+        );
     }
 
     #[test]

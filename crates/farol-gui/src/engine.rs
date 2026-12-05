@@ -21,7 +21,8 @@ use farol_core::crypto::session::SessionCipher;
 use farol_core::framing::{LEN_PREFIX, decode_frame, encode_frame, read_len_prefix};
 use farol_core::ids::{DeviceId, SessionId};
 use farol_core::protocol::{
-    Envelope, Message, Permissions, RejectReason, auth_signing_payload, hello_ack_signing_payload,
+    Envelope, Message, Permissions, RejectReason, SessionRole, auth_signing_payload,
+    hello_ack_signing_payload, session_offer_signing_payload, verify_session_accept,
 };
 use farol_core::session_proto::{
     CHUNK_DATA_MAX, FileReceiver, InputKind, MonitorInfo, SHARED_FILE_MAX, SessionMessage,
@@ -762,43 +763,83 @@ async fn run(
         .as_ref()
         .map(|s| farol_net::p2p::local_candidates(s, p.server))
         .unwrap_or_default();
+    let my_public = identity.public_key();
+    let my_ephemeral = eph.public_bytes();
+    let my_ml_kem_public = eph.ml_kem_public_bytes();
+    // Fase 2: assina a oferta para o host recusar qualquer troca do servidor.
+    let signature = identity.sign_bytes(&session_offer_signing_payload(
+        farol_core::PROTOCOL_VERSION,
+        session,
+        device,
+        &my_public,
+        p.target,
+        &my_ephemeral,
+        &my_ml_kem_public,
+    ));
     write_envelope(
         &mut send,
         &Envelope::new(Message::Connect {
             target: p.target,
             session,
             permissions: p.permissions,
-            ephemeral_key: eph.public_bytes(),
-            ml_kem_public_key: eph.ml_kem_public_bytes(),
+            ephemeral_key: my_ephemeral,
+            ml_kem_public_key: my_ml_kem_public.clone(),
             candidates,
+            signature,
         }),
     )
     .await?;
     send.finish()?;
     let response = read_envelope(&mut recv).await?;
     response.validate()?;
-    let (peer, peer_key, peer_eph, peer_ct, peer_candidates, punch) = match response.message {
-        Message::SessionReady {
-            session: s,
-            peer,
-            peer_key,
-            peer_ephemeral_key,
-            peer_ml_kem_ciphertext,
-            peer_candidates,
-            punch,
-            ..
-        } if s == session => (
-            peer,
-            peer_key,
-            peer_ephemeral_key,
-            peer_ml_kem_ciphertext,
-            peer_candidates,
-            punch,
-        ),
-        Message::ConnectReject { reason, .. } => bail!("{}", reject_text(&reason)),
-        Message::Error { message, .. } => bail!("servidor: {message}"),
-        other => bail!("resposta inesperada: {other:?}"),
-    };
+    let (peer, peer_key, peer_eph, peer_ct, peer_candidates, punch, ready_sig, ready_role) =
+        match response.message {
+            Message::SessionReady {
+                session: s,
+                peer,
+                peer_key,
+                role,
+                peer_ephemeral_key,
+                peer_ml_kem_ciphertext,
+                peer_candidates,
+                punch,
+                signature,
+                ..
+            } if s == session => (
+                peer,
+                peer_key,
+                peer_ephemeral_key,
+                peer_ml_kem_ciphertext,
+                peer_candidates,
+                punch,
+                signature,
+                role,
+            ),
+            Message::ConnectReject { reason, .. } => bail!("{}", reject_text(&reason)),
+            Message::Error { message, .. } => bail!("servidor: {message}"),
+            other => bail!("resposta inesperada: {other:?}"),
+        };
+    // Fase 2: verifica o aceite assinado pelo host antes de derivar a chave.
+    if ready_role != SessionRole::Controller {
+        bail!("papel inesperado no aceite: {ready_role:?}");
+    }
+    if peer_key.device_id() != peer {
+        bail!("ID do host nao corresponde a chave publica apresentada");
+    }
+    verify_session_accept(
+        farol_core::PROTOCOL_VERSION,
+        session,
+        device,
+        &my_public,
+        &my_ephemeral,
+        &my_ml_kem_public,
+        peer,
+        &peer_key,
+        &peer_eph,
+        &peer_ct,
+        &ready_sig,
+    )
+    .context("assinatura do host invalida")?;
     let shared = eph.decapsulate_ml_kem(&peer_ct)?;
     let cipher = Arc::new(eph.derive_cipher_hybrid(&peer_eph, &shared, &session, true));
 

@@ -331,6 +331,7 @@ async fn handle_bi(
             ephemeral_key,
             ml_kem_public_key,
             candidates,
+            signature,
         } => {
             handle_connect(
                 state,
@@ -342,6 +343,7 @@ async fn handle_bi(
                 ephemeral_key,
                 ml_kem_public_key,
                 candidates,
+                signature,
             )
             .await?;
         }
@@ -482,6 +484,7 @@ async fn handle_connect(
     controller_ephemeral_key: [u8; 32],
     controller_ml_kem_public_key: Vec<u8>,
     controller_candidates: Vec<String>,
+    controller_signature: farol_core::crypto::SignatureBytes,
 ) -> Result<()> {
     let stable_id = connection.stable_id();
     let Some(controller) = state.registry.device_by_connection(stable_id).await else {
@@ -541,6 +544,7 @@ async fn handle_connect(
         permissions,
         ephemeral_key: controller_ephemeral_key,
         peer_ml_kem_public_key: controller_ml_kem_public_key.clone(),
+        signature: controller_signature,
     });
     tracing::warn!(%session, "ConnectOffer: enviando para host");
     if let Err(err) = write_envelope(&mut host_send, &offer).await {
@@ -587,6 +591,7 @@ async fn handle_connect(
             ephemeral_key: host_ephemeral_key,
             ml_kem_ciphertext: host_ml_kem_ciphertext,
             candidates: host_candidates,
+            signature: host_signature,
         } if s == session => {
             tracing::warn!(%session, "ConnectAccept recebido");
             // Fase 7: tokens do encontro P2P (um por papel); o endereco publico de
@@ -619,6 +624,7 @@ async fn handle_connect(
                 peer_ml_kem_ciphertext: host_ml_kem_ciphertext.clone(),
                 peer_candidates: host_candidates,
                 punch: offer(farol_net::p2p::CONTROLLER),
+                signature: host_signature,
             });
             write_envelope(send, &ready_to_controller).await?;
 
@@ -632,6 +638,7 @@ async fn handle_connect(
                 peer_ml_kem_ciphertext: host_ml_kem_ciphertext,
                 peer_candidates: controller_candidates,
                 punch: offer(farol_net::p2p::HOST),
+                signature: host_signature,
             });
             write_envelope(&mut host_send, &ready_to_host).await?;
             host_send.finish().ok();
