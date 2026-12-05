@@ -43,43 +43,46 @@ farol-client / farol-gui (controlador)  <->  farol-server (relay/TLS)  <->  faro
 ### 2.1 Subir o farol-server.exe
 
 ```powershell
-.\farol-server.exe --bind 127.0.0.1:47800 --data-dir .farol-server
+.\farol-server.exe --bind 127.0.0.1:47800
 ```
 
-- `--bind <BIND>`: endereco UDP de escuta (padrao `0.0.0.0:47800`). Use `127.0.0.1:47800`
-  para teste local.
-- `--data-dir <DATA_DIR>`: diretorio de dados (identidade do servidor).
-- `--wss`, `--wss-bind`, `--wss-cert`, `--wss-key`, `--quic-cert`, `--quic-key`,
-  `--punch-bind`, `--no-punch`, `--log`: configuracoes avancadas de rede/TLS.
-
-### 2.2 Subir o farol-agent.exe
+### 2.2 Subir o farol-agent.exe (modo simples)
 
 ```powershell
-.\farol-agent.exe --register --server 127.0.0.1:47800 --insecure --no-p2p --data-dir .farol-agent
+.\farol-agent.exe --quickstart
 ```
 
-- `--register`: registra o dispositivo no servidor e aguarda conexoes.
-- `--server <SERVER>`: servidor de sinalizacao (padrao `127.0.0.1:47800`).
-- `--insecure`: modo desenvolvimento/TOFU (nao valida certificado TLS).
-- `--no-p2p`: so usa relay do servidor (nao tenta hole punching direto).
-- O ID do host aparece no log de registro (formato `K7QX-3M2A-...`).
-- Para liberar permissoes especiais no host, use o teto de permissoes:
+O `--quickstart` registra o dispositivo no servidor e aceita ofertas sem prompt
+(com certificado auto-assinado). O ID do host aparece no log (formato `K7QX-3M2A-...`).
+
+### 2.3 Abrir o farol-gui.exe (controlador)
+
+```powershell
+.\farol-gui.exe
+```
+
+Sem argumentos, o `farol-gui` sobe automaticamente o `farol-agent` local em
+`--quickstart` (como processo filho oculto, sem janela de console) e abre o painel.
+Para conectar a um host remoto, use:
+
+```powershell
+.\farol-gui.exe --server 127.0.0.1:47800 --connect <ID_DO_HOST>
+```
+
+No formulario do GUI, preencha: servidor (`ip:porta`), ID do host, codec (`h264`),
+quadros por segundo e taxa (`kbps`). Ao conectar, o host (agente) abre o dialogo de
+aceite (ver secao 4); preencha a resposta (aceitar/recusar) para a sessao comecar.
+
+### 2.4 Permissoes especiais no host
+
+Para liberar permissoes especiais (privacidade, gravacao, wake, etc.) no host, use o
+teto de permissoes no agente:
 
 ```powershell
 .\farol-agent.exe --register --server 127.0.0.1:47800 --grant full,privacy,record,wake
 ```
 
 (`--grant` aceita `view,input,clipboard,files,chat,privacy,record,wake` ou `full`/`all`/`none`.
-
-### 2.3 Abrir o farol-gui.exe (controlador)
-
-```powershell
-.\farol-gui.exe --server 127.0.0.1:47800 --connect <ID_DO_HOST> --insecure --no-p2p
-```
-
-No formulario do GUI, preencha: servidor (`ip:porta`), ID do host, codec (`h264`),
-quadros por segundo e taxa (`kbps`). Ao conectar, o host (agente) abre o dialogo de
-aceite (ver secao 4); preencha a resposta (aceitar/recusar) para a sessao comecar.
 
 ## 3. Cenario 2 — Uso real entre dois computadores (LAN / internet)
 

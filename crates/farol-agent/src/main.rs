@@ -124,6 +124,12 @@ struct Args {
     #[arg(long)]
     accept_all: bool,
 
+    /// Modo simples local: registra no servidor e aceita ofertas sem prompt,
+    /// com certificado auto-assinado (para primeiro uso rapido no mesmo maquina).
+    /// Implica --register, --accept-all e --insecure.
+    #[arg(long)]
+    quickstart: bool,
+
     /// Usa backend headless (sem tela real) para testes/smoke.
     #[arg(long)]
     headless: bool,
@@ -223,11 +229,20 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     init_tracing(&args.log)?;
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
+
+    if args.quickstart {
+        // Modo simples local: registra no servidor e aceita ofertas sem prompt
+        // (para primeiro uso rapido no mesmo maquina). Implica --register,
+        // --accept-all e --insecure (certificado auto-assinado local).
+        args.register = true;
+        args.accept_all = true;
+        args.insecure = true;
+    }
 
     if args.hash_password {
         let mut line = String::new();

@@ -151,6 +151,9 @@ fn client(args: &Args) -> Result<()> {
     }
     app.form.insecure = args.insecure;
     app.form.no_p2p = args.no_p2p;
+    if args.server.is_none() && args.connect.is_none() {
+        start_local_agent_quickstart();
+    }
     shell::run(
         WindowOptions {
             title: format!("Farol {}", farol_core::VERSION),
@@ -161,4 +164,28 @@ fn client(args: &Args) -> Result<()> {
         app,
     )?;
     Ok(())
+}
+
+/// Garante que o agente local esteja rodando em modo simples (`--quickstart`).
+///
+/// Ao abrir o `farol-gui` sem `--server`/`--connect`, sobe o `farol-agent` da
+/// mesma pasta como filho oculto (sem janela de console) no modo rapido local.
+fn start_local_agent_quickstart() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let agent = exe.with_file_name("farol-agent.exe");
+    let mut cmd = std::process::Command::new(&agent);
+    cmd.args(["--quickstart"]);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    // O `Child` nao encerra o processo ao ser descartado; o agente roda ate a
+    // sessao acabar (Ctrl+C do proprio agente).
+    let _ = cmd.spawn();
 }

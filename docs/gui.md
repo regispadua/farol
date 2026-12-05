@@ -29,6 +29,8 @@ apontar outro arquivo `.ttf`. Sem nenhuma fonte, a GUI nao abre (erro claro).
 cargo build -p farol-gui --release
 # cliente grafico
 cargo run -p farol-gui --release
+# sem argumentos: sobe o agente local em --quickstart (filho oculto) e abre o painel
+cargo run -p farol-gui --release
 # com o formulario preenchido
 cargo run -p farol-gui --release -- --server 127.0.0.1:47800 --connect K7QX-3M2A-... --insecure --no-p2p
 ```
@@ -38,6 +40,10 @@ Linux: precisa de OpenGL (Mesa) e das bibliotecas de X11 ou Wayland em execucao
 
 Opcoes: `--data-dir` (ou `FAROL_DATA_DIR`), igual ao `farol-client`: mesma identidade e
 mesma lista TOFU `known_servers`; `--openh264-lib` para o binario da Cisco.
+
+Sem `--server`/`--connect`, o binario sobe o `farol-agent` da mesma pasta em
+`--quickstart` (processo filho oculto, sem janela de console) e abre o painel do
+controlador. Com `--server`/`--connect`, abre direto com o formulario preenchido.
 
 ## Cliente
 
