@@ -574,6 +574,19 @@ pub enum AuditEvent {
         /// SHA-256 em hex.
         sha256: String,
     },
+    /// Oferta de arquivo recusada pelos limites do receptor.
+    FileRejected {
+        /// Sessao.
+        session: String,
+        /// Controlador.
+        peer: String,
+        /// Nome informado na oferta.
+        name: String,
+        /// Tamanho ofertado em bytes.
+        size: u64,
+        /// Motivo da recusa.
+        reason: String,
+    },
     /// Arquivo da pasta compartilhada do host enviado ao controlador.
     FileSent {
         /// Sessao.

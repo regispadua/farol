@@ -1117,6 +1117,18 @@ async fn run(
                             uploads.remove(&transfer_id);
                         }
                     }
+                    SessionMessage::FileReject { transfer_id, reason } => {
+                        // Oferta recusada pelos limites do host (tamanho,
+                        // transferencias simultaneas, bloco duplicado...).
+                        let applies = download.as_ref().is_some_and(|d| {
+                            d.receiver
+                                .as_ref()
+                                .is_none_or(|r| r.transfer_id == transfer_id)
+                        });
+                        if applies && let Some(d) = download.take() {
+                            ev.transfer(TransferEvent::Failed { id: d.id, error: reason });
+                        }
+                    }
                     SessionMessage::FileList { files, detail } => {
                         if detail.starts_with("arquivo recusado")
                             && let Some(d) = download.take_if(|d| d.receiver.is_none())

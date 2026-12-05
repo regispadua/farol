@@ -590,14 +590,20 @@ async fn wait_file_ack(
                     && relay_session == session
                     && env.protocol == farol_core::PROTOCOL_VERSION
                     && let pt = cipher.decrypt(seq, &payload)?
-                    && let Ok(farol_core::session_proto::SessionMessage::FileAck {
-                        transfer_id: ack_id,
-                        offset,
-                    }) = farol_core::session_proto::SessionMessage::decode(&pt)
-                    && ack_id == transfer_id
-                    && offset == expected_offset
                 {
-                    return Ok(());
+                    match farol_core::session_proto::SessionMessage::decode(&pt) {
+                        Ok(farol_core::session_proto::SessionMessage::FileAck {
+                            transfer_id: ack_id,
+                            offset,
+                        }) if ack_id == transfer_id && offset == expected_offset => return Ok(()),
+                        Ok(farol_core::session_proto::SessionMessage::FileReject {
+                            transfer_id: ack_id,
+                            reason,
+                        }) if ack_id == transfer_id => {
+                            bail!("host recusou a transferencia: {reason}")
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(Err(err)) => bail!("conexao encerrada aguardando FileAck: {err}"),
@@ -1356,6 +1362,13 @@ async fn run_connect(
             if let Some(path) = &args.send_file {
                 let data = std::fs::read(path)
                     .with_context(|| format!("falha ao ler {}", path.display()))?;
+                if !farol_core::session_proto::FileReceiver::accepts_offer(data.len() as u64) {
+                    bail!(
+                        "arquivo com {} bytes excede o limite de {}",
+                        data.len(),
+                        farol_core::session_proto::SHARED_FILE_MAX
+                    );
+                }
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())

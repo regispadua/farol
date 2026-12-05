@@ -1925,16 +1925,74 @@ async fn handle_server_stream(
                         size,
                         sha256,
                     } => {
-                        file_receivers.write().await.insert(
-                            transfer_id,
-                            farol_core::session_proto::FileReceiver::new(
-                                transfer_id,
-                                name,
+                        // Fase 4: limites de recepcao antes de reservar memoria.
+                        // Recusa oferta vazia/grande, transferencias simultaneas
+                        // demais e ID repetido; o controlador nunca deve mandar
+                        // blocos de uma oferta recusada.
+                        let reason = {
+                            let mut guard = file_receivers.write().await;
+                            let reason =
+                                if !farol_core::session_proto::FileReceiver::accepts_offer(size) {
+                                    Some(format!(
+                                        "tamanho recusado: {size} bytes (max {})",
+                                        farol_core::session_proto::SHARED_FILE_MAX
+                                    ))
+                                } else if guard.len()
+                                    >= farol_core::session_proto::MAX_ACTIVE_FILE_TRANSFERS
+                                {
+                                    Some(format!(
+                                        "transferencias simultaneas demais (max {})",
+                                        farol_core::session_proto::MAX_ACTIVE_FILE_TRANSFERS
+                                    ))
+                                } else if guard.contains_key(&transfer_id) {
+                                    Some("transferencia duplicada".to_string())
+                                } else {
+                                    None
+                                };
+                            if reason.is_none() {
+                                guard.insert(
+                                    transfer_id,
+                                    farol_core::session_proto::FileReceiver::new(
+                                        transfer_id,
+                                        name.clone(),
+                                        size,
+                                        sha256,
+                                    ),
+                                );
+                            }
+                            reason
+                        };
+                        if let Some(reason) = reason {
+                            let peer = ctx
+                                .sessions
+                                .read()
+                                .await
+                                .get(&session)
+                                .map(|a| a.peer.to_string())
+                                .unwrap_or_default();
+                            tracing::warn!(%session, %peer, %reason, "FileOffer recusada");
+                            ctx.audit(farol_core::access::AuditEvent::FileRejected {
+                                session: session.to_string(),
+                                peer,
+                                name: name.clone(),
                                 size,
-                                sha256,
-                            ),
-                        );
-                        if let Some(cipher) = sessions.read().await.get(&session) {
+                                reason: reason.clone(),
+                            });
+                            if let Some(cipher) = sessions.read().await.get(&session) {
+                                send_session_message(
+                                    conn,
+                                    device,
+                                    session,
+                                    cipher,
+                                    1,
+                                    &farol_core::session_proto::SessionMessage::FileReject {
+                                        transfer_id,
+                                        reason,
+                                    },
+                                )
+                                .await?;
+                            }
+                        } else if let Some(cipher) = sessions.read().await.get(&session) {
                             send_session_message(
                                 conn,
                                 device,
@@ -1968,25 +2026,42 @@ async fn handle_server_stream(
                                 if file.is_some() {
                                     guard.remove(&transfer_id);
                                 }
-                                (ack, file, next)
+                                (ack, file, Some(next))
                             } else {
-                                (None, None, 0)
+                                (None, None, None)
                             }
                         };
                         if let Some(cipher) = sessions.read().await.get(&session) {
-                            let offset = ack_and_file.0.unwrap_or(ack_and_file.2);
-                            send_session_message(
-                                conn,
-                                device,
-                                session,
-                                cipher,
-                                1,
-                                &farol_core::session_proto::SessionMessage::FileAck {
-                                    transfer_id,
-                                    offset,
-                                },
-                            )
-                            .await?;
+                            if let Some(next) = ack_and_file.2 {
+                                let offset = ack_and_file.0.unwrap_or(next);
+                                send_session_message(
+                                    conn,
+                                    device,
+                                    session,
+                                    cipher,
+                                    1,
+                                    &farol_core::session_proto::SessionMessage::FileAck {
+                                        transfer_id,
+                                        offset,
+                                    },
+                                )
+                                .await?;
+                            } else {
+                                // Bloco sem oferta aceita: recusa explicitamente
+                                // em vez de prender o controlador ate o timeout.
+                                send_session_message(
+                                    conn,
+                                    device,
+                                    session,
+                                    cipher,
+                                    1,
+                                    &farol_core::session_proto::SessionMessage::FileReject {
+                                        transfer_id,
+                                        reason: "bloco sem FileOffer aceita".into(),
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                         if let Some((name, data)) = ack_and_file.1 {
                             let dir = std::path::PathBuf::from("farol-downloads");

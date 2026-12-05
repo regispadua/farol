@@ -66,6 +66,13 @@ pub struct SharedFile {
 pub const SHARED_FILE_MAX: u64 = 64 * 1024 * 1024;
 /// Maximo de entradas listadas da pasta compartilhada.
 pub const SHARED_LIST_MAX: usize = 500;
+/// Transferencias de arquivo simultaneas aceitas por um receptor.
+///
+/// Cada receptor pode reservar ate `SHARED_FILE_MAX`; o limite evita que uma
+/// sessao abra ofertas sem fim e esgote a memoria do host.
+pub const MAX_ACTIVE_FILE_TRANSFERS: usize = 8;
+/// Maximo de blocos guardados por transferencia (anti-explosao de mapa).
+pub const MAX_FILE_PARTS: usize = 8192;
 
 /// Botao do mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +293,14 @@ pub enum SessionMessage {
         offset: u64,
         /// Dados do bloco.
         data: Vec<u8>,
+    },
+    /// Oferta recusada pelos limites do receptor (tamanho, transferencias
+    /// simultaneas, blocos ou duplicata). O controlador nao deve enviar blocos.
+    FileReject {
+        /// ID da transferencia recusada.
+        transfer_id: u64,
+        /// Motivo legivel da recusa.
+        reason: String,
     },
     /// Controlador pede a lista da pasta compartilhada do host (exige `files`).
     FileListRequest,
@@ -547,6 +562,8 @@ pub struct FileReceiver {
     pub sha256: [u8; 32],
     parts: std::collections::BTreeMap<u64, Vec<u8>>,
     contiguous: u64,
+    /// Bytes aceitos no mapa (nunca passa de `size`).
+    stored: u64,
 }
 
 impl FileReceiver {
@@ -559,17 +576,41 @@ impl FileReceiver {
             sha256,
             parts: std::collections::BTreeMap::new(),
             contiguous: 0,
+            stored: 0,
         }
     }
 
+    /// A oferta cabe nos limites do receptor? (tamanho positivo e teto).
+    ///
+    /// O receptor nao decide sozinho quantas transferencias simultaneas aceita:
+    /// isso exige o estado da sessao (ver [`MAX_ACTIVE_FILE_TRANSFERS`]).
+    pub fn accepts_offer(size: u64) -> bool {
+        size > 0 && size <= SHARED_FILE_MAX
+    }
+
     /// Adiciona chunk; `data.len() <= CHUNK_DATA_MAX`. Retorna `FileAck` offset.
+    ///
+    /// Recusa bloco vazio, fora do tamanho, duplicado, que estoure o numero de
+    /// blocos ([`MAX_FILE_PARTS`]) ou que faca o total aceito passar de `size`
+    /// (blocos sobrepostos nao podem inflar a memoria).
     pub fn push_chunk(&mut self, offset: u64, data: Vec<u8>) -> Option<u64> {
-        if data.len() > CHUNK_DATA_MAX {
+        if data.is_empty() || data.len() > CHUNK_DATA_MAX {
             return None;
         }
-        if offset + data.len() as u64 > self.size {
+        let end = offset.checked_add(data.len() as u64)?;
+        if end > self.size {
             return None;
         }
+        if self.parts.contains_key(&offset) {
+            return None;
+        }
+        if self.parts.len() >= MAX_FILE_PARTS {
+            return None;
+        }
+        if self.stored + data.len() as u64 > self.size {
+            return None;
+        }
+        self.stored += data.len() as u64;
         self.parts.insert(offset, data);
         self.advance();
         Some(self.contiguous)
@@ -703,6 +744,48 @@ mod tests {
         assert!(bad.complete() && bad.finish().is_none());
         // bloco alem do tamanho e recusado
         assert_eq!(bad.push_chunk(2, vec![9, 9]), None);
+    }
+
+    #[test]
+    fn limite_de_recepcao_recusa_abuso() {
+        assert!(!FileReceiver::accepts_offer(0));
+        assert!(FileReceiver::accepts_offer(1));
+        assert!(FileReceiver::accepts_offer(SHARED_FILE_MAX));
+        assert!(!FileReceiver::accepts_offer(SHARED_FILE_MAX + 1));
+
+        // Bloco vazio e bloco alem do tamanho sao recusados.
+        let mut r = FileReceiver::new(1, "a".into(), 8, [0u8; 32]);
+        assert_eq!(r.push_chunk(0, vec![]), None);
+        assert_eq!(r.push_chunk(7, vec![1, 2]), None);
+        // Blocos sobrepostos nao podem somar mais que `size`.
+        assert_eq!(r.push_chunk(0, vec![1, 2, 3, 4, 5]), Some(5));
+        assert_eq!(r.push_chunk(3, vec![6, 7, 8, 9, 10]), None);
+        // Duplicata no mesmo offset e recusada.
+        assert_eq!(r.push_chunk(0, vec![1, 2, 3, 4, 5]), None);
+
+        // Numero de blocos limitado: nao da para encher o mapa com 1 byte cada.
+        let mut many = FileReceiver::new(2, "b".into(), SHARED_FILE_MAX, [0u8; 32]);
+        for i in 0..MAX_FILE_PARTS as u64 {
+            let data = vec![0u8; 1];
+            assert_eq!(many.push_chunk(i, data), Some(i + 1));
+        }
+        assert_eq!(many.push_chunk(MAX_FILE_PARTS as u64, vec![0u8; 1]), None);
+        // Blocos sem buraco continuam remontando normalmente.
+        let data: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let mut ok = FileReceiver::new(3, "c".into(), data.len() as u64, sha256_bytes(&data));
+        assert!(ok.push_chunk(0, data.clone()).is_some());
+        assert!(ok.complete());
+        assert_eq!(ok.finish().unwrap(), data);
+
+        // FileReject sobrevive ao JSON.
+        let reject = SessionMessage::FileReject {
+            transfer_id: 7,
+            reason: "limite".into(),
+        };
+        assert_eq!(
+            SessionMessage::decode(&reject.encode().unwrap()).unwrap(),
+            reject
+        );
     }
 
     #[test]
