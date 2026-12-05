@@ -25,7 +25,7 @@ clap = { version = "4", features = ["derive", "env"] }
 egui = { version = "0.33", default-features = false }
 egui-winit = { version = "0.33", default-features = false, features = ["x11", "wayland"] }
 egui_glow = { version = "0.33", default-features = false, features = ["winit", "x11", "wayland"] }
-glow = "0.16"
+glow = "0.18"
 glutin = "0.32"
 glutin-winit = "0.5"
 farol-core.workspace = true
